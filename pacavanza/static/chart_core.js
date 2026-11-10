@@ -269,19 +269,43 @@ class PACChartApp {
   // ── Time Helpers ──────────────────────────────────────────────────
   isoToLWTime(iso) { return Math.floor(Date.parse(iso) / 1000); }
 
+  /**
+   * Convert a unix timestamp into local calendar parts for the given time zone.
+   *
+   * Performance: constructing an Intl.DateTimeFormat is very expensive, and this
+   * helper is called for every bar on every tick (grouping, RVOL, trading hours).
+   * The formatter is therefore cached per time zone and the result is memoized
+   * per (timeZone, timestamp). The returned object is shared and frozen, so
+   * callers must treat it as read-only.
+   */
   getLocalParts(unixSeconds, timeZone) {
-    const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone, hour12: false,
-      year: "numeric", month: "2-digit", day: "2-digit",
-      hour: "2-digit", minute: "2-digit", second: "2-digit",
-    }).formatToParts(new Date(unixSeconds * 1000));
+    const cacheKey = `${timeZone}|${unixSeconds}`;
+    const cache = PACChartApp._localPartsCache;
+    const cached = cache.get(cacheKey);
+    if (cached) return cached;
+
+    let fmt = PACChartApp._dtfCache.get(timeZone);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat("en-GB", {
+        timeZone, hour12: false,
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit", second: "2-digit",
+      });
+      PACChartApp._dtfCache.set(timeZone, fmt);
+    }
+
     const map = {};
-    parts.forEach((p) => (map[p.type] = p.value));
-    return {
+    fmt.formatToParts(new Date(unixSeconds * 1000)).forEach((p) => (map[p.type] = p.value));
+    const result = Object.freeze({
       year: parseInt(map.year, 10), month: parseInt(map.month, 10), day: parseInt(map.day, 10),
       hour: parseInt(map.hour, 10), minute: parseInt(map.minute, 10), second: parseInt(map.second, 10),
       ymd: `${map.year}-${map.month}-${map.day}`,
-    };
+    });
+
+    // Bound memory: bars are a few thousand, so this limit is rarely reached.
+    if (cache.size >= PACChartApp.LOCAL_PARTS_CACHE_MAX) cache.clear();
+    cache.set(cacheKey, result);
+    return result;
   }
 
   hhmmToMinutes(hhmm) {
@@ -947,15 +971,14 @@ class PACChartApp {
     const { ymd, hour, minute } = this.getLocalParts(t, tz);
     const hhmm = `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 
-    // Calculate today's cumulative volume up to current bar
+    // Calculate today's cumulative volume up to current bar.
+    // Summation is order-independent, so iterate the map directly instead of
+    // copying + sorting all bars on every tick.
     let todayCum = 0;
-    const sortedBars = Array.from(cm.data.values()).sort((a, b) => a.time - b.time);
-    for (const b of sortedBars) {
-      const bParts = this.getLocalParts(b.time, tz);
-      if (bParts.ymd === ymd) {
-        if (b.time < t) todayCum += (b.volume || 0);
-        else if (b.time === t) todayCum += vol;
-      }
+    for (const b of cm.data.values()) {
+      if (b.time > t) continue;
+      if (this.getLocalParts(b.time, tz).ymd !== ymd) continue;
+      todayCum += b.time === t ? vol : (b.volume || 0);
     }
 
     // Update today's cumVolMap
@@ -1124,3 +1147,9 @@ class PACChartApp {
     }
   }
 }
+
+// Shared caches for getLocalParts(): one Intl.DateTimeFormat per time zone and
+// memoized calendar parts per (timeZone, timestamp).
+PACChartApp._dtfCache = new Map();
+PACChartApp._localPartsCache = new Map();
+PACChartApp.LOCAL_PARTS_CACHE_MAX = 50000;
