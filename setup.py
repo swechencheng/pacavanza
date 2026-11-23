@@ -13,9 +13,11 @@ setuptools.setup(
         "redis==8.0.0",
         "fastapi==0.137.1",
         "uvicorn==0.49.0",
+        "websockets==17.4",
         "aiohttp==3.14.1",
         "ib-async==2.1.0",
         "mplfinance==0.12.10b0",
+        "six==1.17.0",
     ],
     entry_points={
         "console_scripts": ["run-pacavanza = pacavanza.daemon_controller:main"]
