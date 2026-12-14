@@ -809,6 +809,10 @@ class BaseMarketCollector:
             except Exception:
                 pass
 
+    def _extra_tasks(self, loop):
+        """Hook for subclasses to register additional background asyncio tasks."""
+        return []
+
     # ── Entry point ───────────────────────────────────────────────────
 
     def run(self):
@@ -825,6 +829,7 @@ class BaseMarketCollector:
             loop.create_task(self.real_market_loop()),
             loop.create_task(self.periodic_saver()),
         ]
+        main_tasks.extend(self._extra_tasks(loop))
         self._tasks = main_tasks.copy()
 
         if threading.current_thread() is threading.main_thread():

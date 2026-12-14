@@ -238,12 +238,16 @@ class FutureTradeMonitor:
     # ------------------------------------------------------------------
 
     def _init_contract(self, meta: Dict[str, Any]) -> None:
-        """Initialise the active contract local symbol."""
+        """Initialise the active contract local symbol (supports flat or nested meta)."""
         local_symbol = None
-        for key, val in meta.items():
-            if isinstance(val, dict) and "name" in val:
-                local_symbol = val["name"]
-                break
+        if isinstance(meta, dict):
+            if isinstance(meta.get("name"), str) and meta.get("name"):
+                local_symbol = meta["name"]
+            else:
+                for _key, val in meta.items():
+                    if isinstance(val, dict) and "name" in val:
+                        local_symbol = val["name"]
+                        break
 
         if local_symbol and local_symbol != self._contract_local_symbol:
             self._contract_local_symbol = local_symbol
@@ -802,6 +806,21 @@ class FutureTradeMonitor:
                 if not instrument_id or not bar:
                     continue
 
+                if (
+                    self._contract_local_symbol
+                    and instrument_id.upper() != self._contract_local_symbol.upper()
+                ):
+                    mismatched = getattr(self, "_mismatched_sids", None)
+                    if mismatched is None:
+                        mismatched = set()
+                        self._mismatched_sids = mismatched
+                    if instrument_id not in mismatched:
+                        mismatched.add(instrument_id)
+                        LOGGER.warning(
+                            f"Ignoring bars for {instrument_id}: active IBKR contract is {self._contract_local_symbol}"
+                        )
+                    continue
+
                 # Normalise timestamps
                 for key in ("start_time", "end_time"):
                     if key in bar and isinstance(bar[key], str):
@@ -850,13 +869,30 @@ class FutureTradeMonitor:
             self._redis = None
 
     async def _fetch_metadata(self) -> Dict[str, Any]:
-        """Fetch metadata for the active instrument asynchronously."""
+        """Fetch metadata for the active IBKR-aligned contract asynchronously."""
+        if self._http is not None:
+            try:
+                async with self._http.get(
+                    f"{self._backend_url}/active_future",
+                    timeout=aiohttp.ClientTimeout(total=3),
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if isinstance(data, dict) and data.get("name"):
+                            return data
+            except Exception as exc:
+                LOGGER.debug(f"Backend /active_future unavailable ({exc}); falling back to IBKR+Avanza")
+
+        from pacavanza.modules.ibkr_client_instance import resolve_ibkr_local_symbol
         from pacavanza.utils.utils import fetch_active_omxs30_future
 
         loop = asyncio.get_running_loop()
         try:
-            # run_in_executor to avoid blocking the event loop
-            data = await loop.run_in_executor(None, fetch_active_omxs30_future)
+            def _resolve_and_fetch():
+                sym = resolve_ibkr_local_symbol()
+                return fetch_active_omxs30_future(target_name=sym)
+
+            data = await loop.run_in_executor(None, _resolve_and_fetch)
             return data.get("OMXS30", {})
         except Exception as exc:
             LOGGER.warning(f"Error fetching metadata: {exc}")
@@ -900,6 +936,7 @@ class FutureTradeMonitor:
             while not self._shutting_down:
                 try:
                     meta = await self._fetch_metadata()
+                    self._init_contract(meta)
                     tz_name = meta.get("timezone", "Europe/Stockholm")
                     try:
                         zone = ZoneInfo(tz_name)

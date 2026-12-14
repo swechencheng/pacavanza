@@ -1724,6 +1724,11 @@ class IbkrTrading(BaseAvanzaTrading):
                         "quantity": float(exec_obj.shares),
                         "orderId": exec_obj.orderId,
                         "execId": exec_obj.execId,
+                        "localSymbol": (
+                            getattr(fill.contract, "localSymbol", None)
+                            or getattr(self.contract, "localSymbol", None)
+                            or ""
+                        ),
                     }
                     self._on_fill_callback(fill_record)
                 except Exception as e:
@@ -1874,6 +1879,11 @@ class IbkrTrading(BaseAvanzaTrading):
                     "quantity": float(exec_obj.shares),
                     "orderId": trade.order.orderId,
                     "execId": exec_obj.execId,
+                    "localSymbol": (
+                        getattr(trade.contract, "localSymbol", None)
+                        or getattr(self.contract, "localSymbol", None)
+                        or ""
+                    ),
                 }
                 LOGGER.info(f"Fill detected: {fill_record}")
                 self._on_fill_callback(fill_record)

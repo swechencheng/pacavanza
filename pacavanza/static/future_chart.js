@@ -214,6 +214,17 @@ class FutureChartApp extends PACChartApp {
       return;
     }
 
+    if (msg.type === "active_future_changed" && msg.future && msg.future.key) {
+      if (msg.future.key !== window.PAC_TRADING_STATE.futureInstrument) {
+        this._remoteLog(
+          "WARN",
+          `Active future changed from ${window.PAC_TRADING_STATE.futureInstrument} to ${msg.future.key}; reloading chart`
+        );
+        window.location.reload();
+      }
+      return;
+    }
+
     if (window.HISTORICAL_VIEW_ACTIVE) {
       return;
     }
@@ -230,12 +241,14 @@ class FutureChartApp extends PACChartApp {
 
     // Handle order depth (tape) updates
     if (msg.type === "depth") {
+      if (msg.instrument && msg.instrument !== window.PAC_TRADING_STATE.futureInstrument) return;
       this._renderDepth(msg);
       return;
     }
 
     // Handle completed trades stream
     if (msg.type === "trade" && msg.data) {
+      if (msg.instrument && msg.instrument !== window.PAC_TRADING_STATE.futureInstrument) return;
       this._recentTrades.unshift(msg.data);
       if (this._recentTrades.length > 50) {
         this._recentTrades.pop();
@@ -247,12 +260,20 @@ class FutureChartApp extends PACChartApp {
 
     // Handle history correction stream
     if (msg.type === "history_correction" && msg.bars && Array.isArray(msg.bars)) {
+      if (msg.instrument && msg.instrument !== window.PAC_TRADING_STATE.futureInstrument) return;
       this._applyHistoryCorrection(this.chartFuture, msg.bars);
       return;
     }
 
     // Handle real-time fill marker broadcasts
     if (msg.type === "fill" && msg.fill) {
+      if (
+        msg.fill.localSymbol &&
+        window.PAC_TRADING_STATE.futureInstrument &&
+        msg.fill.localSymbol.toLowerCase() !== window.PAC_TRADING_STATE.futureInstrument.toLowerCase()
+      ) {
+        return;
+      }
       this._addFillMarker(msg.fill);
       return;
     }
@@ -260,6 +281,7 @@ class FutureChartApp extends PACChartApp {
     if (msg.instrument !== window.PAC_TRADING_STATE.futureInstrument || !msg.bar) return;
 
     const t = this.isoToLWTime(msg.bar.start_time);
+    const isNewBar = this.chartFuture.lastBarTime !== null && t > this.chartFuture.lastBarTime;
     const candleData = {
       time: t,
       open: +msg.bar.open,
@@ -276,6 +298,9 @@ class FutureChartApp extends PACChartApp {
       this._applyBarCompleted(this.chartFuture, candleData);
       this.clearCountdown(true);
       this.ensureMarketCountdown(this.chartFuture.groupingState);
+    }
+    if (isNewBar && this._fillMarkers.length > 0) {
+      this._renderFillMarkers();
     }
     this._applyEMAFromMsg(this.chartFuture, msg);
   }
@@ -575,7 +600,7 @@ class FutureChartApp extends PACChartApp {
             errMsg = parsed.detail;
           }
         } catch (_) { }
-        if (alertOnError) {
+        if (alertOnError || res.status === 409) {
           alert(`Error: ${errMsg}`);
         }
         return null;
@@ -781,7 +806,7 @@ class FutureChartApp extends PACChartApp {
         }
 
         const res = await this._callApi("/ibkr/place_breakout_stop_oca", {
-          volume, highPrice, lowPrice
+          instrumentId: instrument(), volume, highPrice, lowPrice
         }, "POST", true);
         if (res) {
           console.log("[ibkr] Breakout Stop OCA placed:", res);
@@ -801,7 +826,7 @@ class FutureChartApp extends PACChartApp {
           return;
         }
         const res = await this._callApi("/ibkr/limit_buy", {
-          volume, price
+          instrumentId: instrument(), volume, price
         }, "POST", true);
         if (res) {
           console.log("[ibkr] Limit Buy placed:", res);
@@ -821,7 +846,7 @@ class FutureChartApp extends PACChartApp {
           return;
         }
         const res = await this._callApi("/ibkr/limit_sell", {
-          volume, price
+          instrumentId: instrument(), volume, price
         }, "POST", true);
         if (res) {
           console.log("[ibkr] Limit Sell placed:", res);
@@ -841,7 +866,7 @@ class FutureChartApp extends PACChartApp {
           return;
         }
         const res = await this._callApi("/ibkr/bare_buy_stop", {
-          volume, price
+          instrumentId: instrument(), volume, price
         }, "POST", true);
         if (res) {
           console.log("[ibkr] Bare Buy Stop placed:", res);
@@ -861,7 +886,7 @@ class FutureChartApp extends PACChartApp {
           return;
         }
         const res = await this._callApi("/ibkr/bare_sell_stop", {
-          volume, price
+          instrumentId: instrument(), volume, price
         }, "POST", true);
         if (res) {
           console.log("[ibkr] Bare Sell Stop placed:", res);

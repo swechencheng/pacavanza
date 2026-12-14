@@ -32,6 +32,18 @@ CHANNEL = "pacavanza:future_updates"
 class TrendBarAlertDaemon:
     def __init__(self):
         ibkr_local_symbol = resolve_ibkr_local_symbol()
+        if not ibkr_local_symbol:
+            try:
+                import requests
+                from pacavanza.config import BACKEND_PORT
+
+                resp = requests.get(
+                    f"http://localhost:{BACKEND_PORT}/active_future", timeout=2
+                )
+                if resp.status_code == 200:
+                    ibkr_local_symbol = resp.json().get("name")
+            except Exception:
+                pass
         raw_instruments = fetch_active_omxs30_future(target_name=ibkr_local_symbol)
         self.instruments = flatten_instrument_list(raw_instruments)
         self.active_sid = list(self.instruments.keys())[0] if self.instruments else None

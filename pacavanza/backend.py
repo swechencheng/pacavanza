@@ -117,37 +117,192 @@ def create_app(
     # Completely independent of ava_mini_future_list.json.
     # active_future_info: { key, name, orderbookId, timezone, market_open, market_close }
     active_future_info: Dict[str, Any] = {}
+    MAX_RECENT_BARS = 3600
 
-    # Resolve the active IBKR future's localSymbol via a quick sync connection.
-    # Uses clientId+1 from config so it won't clash with the persistent backend connection.
+    # Separate bar storage and locks for IBKR trading
+    ibkr_recent_bars: Dict[str, List[Dict[str, Any]]] = {}
+    ibkr_bars_locks: Dict[str, asyncio.Lock] = {}
+    ibkr_bars_locks_map_lock = asyncio.Lock()
+    ibkr_metadata: Dict[str, Dict[str, Any]] = {}
+    ibkr_metadata_locks: Dict[str, asyncio.Lock] = {}
+    ibkr_metadata_locks_map_lock = asyncio.Lock()
+
+    def _load_ohlc_for_future_key(future_key: str, meta: Dict[str, Any]) -> None:
+        """Load disk OHLC bars into recent_bars and ibkr_recent_bars for future_key."""
+        if not future_key:
+            return
+        data_file = f"ohlc_{future_key}.json"
+
+        if not recent_bars.get(future_key):
+            recent_bars[future_key] = []
+            try:
+                with open(data_file, "r") as f:
+                    data = json.load(f)
+                for bar in data:
+                    start = datetime.fromisoformat(bar["start_time"])
+                    end = datetime.fromisoformat(bar["end_time"])
+                    if start.tzinfo is None:
+                        start = start.replace(tzinfo=timezone.utc)
+                    else:
+                        start = start.astimezone(timezone.utc)
+                    if end.tzinfo is None:
+                        end = end.replace(tzinfo=timezone.utc)
+                    else:
+                        end = end.astimezone(timezone.utc)
+                    bar["start_time"] = start
+                    bar["end_time"] = end
+                    recent_bars[future_key].append(bar)
+                LOGGER.info(
+                    f"[{future_key}] Loaded {len(recent_bars[future_key])} bars from {data_file}"
+                )
+            except FileNotFoundError:
+                LOGGER.info(f"[{future_key}] No previous data file {data_file}.")
+            except Exception as e:
+                LOGGER.error(f"[{future_key}] Failed to load OHLC data: {e}")
+
+        if future_key not in ibkr_recent_bars:
+            from zoneinfo import ZoneInfo
+
+            tz_name = meta.get("timezone", "Europe/Stockholm")
+            market_open_str = meta.get("market_open", "09:00")
+            market_close_str = meta.get("market_close", "17:45")
+            zone = ZoneInfo(tz_name)
+            oh, om = (int(x) for x in market_open_str.split(":"))
+            ch, cm = (int(x) for x in market_close_str.split(":"))
+
+            def _is_rth(utc_time):
+                local = utc_time.astimezone(zone)
+                t = (local.hour, local.minute)
+                return (oh, om) <= t < (ch, cm)
+
+            ibkr_recent_bars[future_key] = []
+            skipped = 0
+            try:
+                with open(data_file, "r") as f:
+                    data = json.load(f)
+                for bar in data:
+                    start = datetime.fromisoformat(bar["start_time"])
+                    end = datetime.fromisoformat(bar["end_time"])
+                    if start.tzinfo is None:
+                        start = start.replace(tzinfo=timezone.utc)
+                    else:
+                        start = start.astimezone(timezone.utc)
+                    if end.tzinfo is None:
+                        end = end.replace(tzinfo=timezone.utc)
+                    else:
+                        end = end.astimezone(timezone.utc)
+                    bar["start_time"] = start
+                    bar["end_time"] = end
+                    if not _is_rth(start):
+                        skipped += 1
+                        continue
+                    if (end - start).total_seconds() > 600:
+                        skipped += 1
+                        continue
+                    ibkr_recent_bars[future_key].append(bar)
+                LOGGER.info(
+                    f"[IBKR] Loaded {len(ibkr_recent_bars[future_key])} "
+                    f"RTH bars for {future_key} "
+                    f"(filtered {skipped} out-of-hours)"
+                )
+            except FileNotFoundError:
+                LOGGER.info(f"[IBKR] No data file {data_file}")
+            except Exception as e:
+                LOGGER.error(f"[IBKR] Failed to load bars: {e}")
+
+    def _apply_active_future(
+        flat_active: Dict[str, Any], requested_symbol: str | None = None
+    ) -> bool:
+        """Apply flattened active future metadata in-place and load its bars."""
+        if not flat_active:
+            return False
+        key, meta = next(iter(flat_active.items()))
+        prev_name = active_future_info.get("name")
+        new_name = meta.get("name", "")
+        changed = bool(prev_name and prev_name.upper() != new_name.upper())
+
+        active_future_info.clear()
+        active_future_info.update({"key": key, **meta})
+        active_future_info.setdefault("tick_size", 0.25)
+        instrument_list.update(flat_active)
+        _load_ohlc_for_future_key(key, meta)
+
+        if changed:
+            LOGGER.warning(
+                f"Active future contract re-synced from {prev_name} to {new_name} "
+                f"(requested={requested_symbol})"
+            )
+            return True
+        if not prev_name:
+            LOGGER.info(f"Loaded active future: {key} ({new_name})")
+            return True
+        return False
+
+    def _sync_active_future_sync(target_symbol: str | None) -> bool:
+        """Synchronously fetch and apply active future targeting target_symbol."""
+        if (
+            target_symbol
+            and active_future_info.get("name", "").upper() == target_symbol.upper()
+        ):
+            return False
+        raw_active = fetch_active_omxs30_future(target_name=target_symbol)
+        return _apply_active_future(
+            flatten_instrument_list(raw_active), requested_symbol=target_symbol
+        )
+
+    async def _sync_active_future_async(target_symbol: str | None) -> bool:
+        """Asynchronously fetch Avanza metadata without blocking event loop and apply on loop."""
+        if (
+            target_symbol
+            and active_future_info.get("name", "").upper() == target_symbol.upper()
+        ):
+            return False
+        loop = asyncio.get_running_loop()
+        raw_active = await loop.run_in_executor(
+            None, lambda: fetch_active_omxs30_future(target_name=target_symbol)
+        )
+        return _apply_active_future(
+            flatten_instrument_list(raw_active), requested_symbol=target_symbol
+        )
+
+    # Resolve the active IBKR future's localSymbol via a quick sync connection
+    # (skip if an injected ibkr_trading already provides a qualified contract).
     from pacavanza.modules.ibkr_client_instance import resolve_ibkr_local_symbol
 
-    ibkr_local_symbol = resolve_ibkr_local_symbol()
+    injected_symbol = (
+        getattr(getattr(ibkr_trading, "contract", None), "localSymbol", None)
+        if ibkr_trading is not None
+        else None
+    )
+    ibkr_local_symbol = (
+        injected_symbol
+        if isinstance(injected_symbol, str) and injected_symbol
+        else resolve_ibkr_local_symbol()
+    )
 
     try:
-        raw_active = fetch_active_omxs30_future(target_name=ibkr_local_symbol)
-        flat_active = flatten_instrument_list(raw_active)
-        if flat_active:
-            key, meta = next(iter(flat_active.items()))
-            active_future_info = {"key": key, **meta}
-            # also register in instrument_list so /history and trading endpoints can serve it
-            instrument_list.update(flat_active)
-            LOGGER.info(f"Loaded active future: {key} ({meta.get('name', '')})")
+        _sync_active_future_sync(ibkr_local_symbol)
     except Exception as e:
         LOGGER.warning("Could not fetch active future: %s", e)
 
     # ── Fill markers persistence ──────────────────────────────────────────
-    def get_fills_file_path() -> str:
-        """Get the dynamic fills file path based on the active future."""
+    def get_fills_file_path(local_symbol: str = None) -> str:
+        """Get the dynamic fills file path based on the executed/active IBKR future."""
+        if local_symbol:
+            return f"fills_{local_symbol.upper()}.json"
+        contract_sym = (
+            getattr(getattr(ibkr_trading, "contract", None), "localSymbol", None)
+            if ibkr_trading is not None
+            else None
+        )
+        if isinstance(contract_sym, str) and contract_sym:
+            return f"fills_{contract_sym.upper()}.json"
         name = active_future_info.get("name", "unknown")
-        return f"fills_{name}.json"
+        return f"fills_{name.upper() if name != 'unknown' else name}.json"
 
     def _load_fills(instrument_id: str = None) -> List[Dict[str, Any]]:
         """Load persisted fills from disk for the current contract or specified instrument."""
-        if instrument_id:
-            file_path = f"fills_{instrument_id.upper()}.json"
-        else:
-            file_path = get_fills_file_path()
+        file_path = get_fills_file_path(instrument_id)
 
         try:
             with open(file_path, "r") as f:
@@ -156,23 +311,25 @@ def create_app(
             return []
 
     def _save_fill(fill_record: Dict[str, Any]) -> None:
-        """Append a fill record to the persistent JSON file for the current contract."""
-        fills = _load_fills()
+        """Append a fill record to the persistent JSON file for its contract."""
+        local_symbol = fill_record.get("localSymbol") or None
+        fills = _load_fills(instrument_id=local_symbol)
         # Deduplicate by execId
         if any(f.get("execId") == fill_record.get("execId") for f in fills):
             return
         fills.append(fill_record)
-        file_path = get_fills_file_path()
+        file_path = get_fills_file_path(local_symbol)
         with open(file_path, "w") as f:
             json.dump(fills, f, default=str)
 
-    MAX_RECENT_BARS = 3600
-
     # Initialize known instruments without overwriting the defaultdict
     for sid in instrument_list.keys():
-        recent_bars[sid] = []
+        if sid not in recent_bars:
+            recent_bars[sid] = []
 
     for sid in list(recent_bars.keys()):
+        if recent_bars[sid]:
+            continue
         data_file = f"ohlc_{sid}.json"
         try:
             with open(data_file, "r") as f:
@@ -213,80 +370,9 @@ def create_app(
         LOGGER.warning(f"Failed to initialize AvanzaTrading: {e}")
         trading = None
 
-    # instantiate IbkrTrading (if IBKR connection is available)
-    # IbkrTrading gets its OWN recent_bars (not shared with Avanza redis subscriber)
-    # so that Avanza SSE price updates don't corrupt IBKR bar data.
     # ── IBKR trading state (populated in lifespan once IB connects or injected) ──
     ibkr_trading = ibkr_trading
     ibkr_portfolio = ibkr_portfolio
-
-    # Build separate bar storage for the active future.
-    # IbkrTrading gets its OWN recent_bars (not shared with Avanza redis subscriber)
-    # so that Avanza SSE price updates don't corrupt IBKR bar data.
-    ibkr_recent_bars: Dict[str, List[Dict[str, Any]]] = {}
-    if active_future_info:
-        future_key = active_future_info.get("key")
-        if future_key:
-            # RTH filter: only keep bars within market hours
-            from zoneinfo import ZoneInfo
-
-            tz_name = active_future_info.get("timezone", "Europe/Stockholm")
-            market_open_str = active_future_info.get("market_open", "09:00")
-            market_close_str = active_future_info.get("market_close", "17:45")
-            zone = ZoneInfo(tz_name)
-            oh, om = (int(x) for x in market_open_str.split(":"))
-            ch, cm = (int(x) for x in market_close_str.split(":"))
-
-            def _is_rth(utc_time):
-                """Return True if utc_time is within regular trading hours."""
-                local = utc_time.astimezone(zone)
-                t = (local.hour, local.minute)
-                return (oh, om) <= t < (ch, cm)
-
-            ibkr_recent_bars[future_key] = []
-            data_file = f"ohlc_{future_key}.json"
-            skipped = 0
-            try:
-                with open(data_file, "r") as f:
-                    data = json.load(f)
-                for bar in data:
-                    start = datetime.fromisoformat(bar["start_time"])
-                    end = datetime.fromisoformat(bar["end_time"])
-                    if start.tzinfo is None:
-                        start = start.replace(tzinfo=timezone.utc)
-                    else:
-                        start = start.astimezone(timezone.utc)
-                    if end.tzinfo is None:
-                        end = end.replace(tzinfo=timezone.utc)
-                    else:
-                        end = end.astimezone(timezone.utc)
-                    bar["start_time"] = start
-                    bar["end_time"] = end
-                    # Skip bars outside RTH
-                    if not _is_rth(start):
-                        skipped += 1
-                        continue
-                    # Skip dirty in-progress bars (duration >> interval)
-                    if (end - start).total_seconds() > 600:
-                        skipped += 1
-                        continue
-                    ibkr_recent_bars[future_key].append(bar)
-                LOGGER.info(
-                    f"[IBKR] Loaded {len(ibkr_recent_bars[future_key])} "
-                    f"RTH bars for {future_key} "
-                    f"(filtered {skipped} out-of-hours)"
-                )
-            except FileNotFoundError:
-                LOGGER.info(f"[IBKR] No data file {data_file}")
-            except Exception as e:
-                LOGGER.error(f"[IBKR] Failed to load bars: {e}")
-
-    # Separate locks for IBKR bars
-    ibkr_bars_locks: Dict[str, asyncio.Lock] = {}
-    ibkr_bars_locks_map_lock = asyncio.Lock()
-    ibkr_metadata: Dict[str, Dict[str, Any]] = {}
-    ibkr_metadata_locks: Dict[str, asyncio.Lock] = {}
-    ibkr_metadata_locks_map_lock = asyncio.Lock()
 
     # Background task: subscribe to redis channel and forward events
     async def _redis_subscriber_task():
@@ -697,6 +783,20 @@ def create_app(
                             try:
                                 ib = get_ib()
                                 contract = get_contract()
+                                contract_sym = getattr(contract, "localSymbol", None)
+                                if isinstance(contract_sym, str) and contract_sym:
+                                    try:
+                                        if await _sync_active_future_async(contract_sym):
+                                            await manager.broadcast(
+                                                {
+                                                    "type": "active_future_changed",
+                                                    "future": dict(active_future_info),
+                                                }
+                                            )
+                                    except Exception as sync_err:
+                                        LOGGER.warning(
+                                            f"Failed to sync active future on deferred IBKR init ({contract_sym}): {sync_err}"
+                                        )
 
                                 from pacavanza.modules.ibkr_trading import IbkrTrading
 
@@ -720,6 +820,42 @@ def create_app(
 
                                 # Register reconnect callback for future reconnects
                                 def _on_ibkr_reconnect():
+                                    try:
+                                        reconn_contract = get_contract()
+                                        reconn_sym = getattr(
+                                            reconn_contract, "localSymbol", None
+                                        )
+                                        if (
+                                            isinstance(reconn_sym, str)
+                                            and reconn_sym
+                                            and active_future_info.get("name", "").upper()
+                                            != reconn_sym.upper()
+                                        ):
+                                            async def _resync_on_reconnect():
+                                                try:
+                                                    if await _sync_active_future_async(
+                                                        reconn_sym
+                                                    ):
+                                                        await manager.broadcast(
+                                                            {
+                                                                "type": "active_future_changed",
+                                                                "future": dict(
+                                                                    active_future_info
+                                                                ),
+                                                            }
+                                                        )
+                                                except Exception as ex:
+                                                    LOGGER.warning(
+                                                        f"Failed to resync active future on reconnect ({reconn_sym}): {ex}"
+                                                    )
+
+                                            asyncio.get_running_loop().create_task(
+                                                _resync_on_reconnect()
+                                            )
+                                    except Exception as ex:
+                                        LOGGER.warning(
+                                            f"Error checking contract on IBKR reconnect: {ex}"
+                                        )
                                     if ibkr_trading and hasattr(
                                         ibkr_trading, "_setup_trade_subscription"
                                     ):
@@ -810,12 +946,21 @@ def create_app(
         # Connect IBKR via the unified singleton (async, inside the correct loop)
         from pacavanza.modules.ibkr_client_instance import (
             init_ibkr_async,
+            get_contract,
             register_reconnect_callback,
             disconnect as ibkr_disconnect,
         )
 
         try:
             ib, contract = await init_ibkr_async()
+            contract_sym = getattr(contract, "localSymbol", None)
+            if isinstance(contract_sym, str) and contract_sym:
+                try:
+                    await _sync_active_future_async(contract_sym)
+                except Exception as sync_err:
+                    LOGGER.warning(
+                        f"Failed to sync active future on IBKR lifespan connect ({contract_sym}): {sync_err}"
+                    )
 
             from pacavanza.modules.ibkr_trading import IbkrTrading
 
@@ -839,6 +984,36 @@ def create_app(
 
             # Re-setup trade subscriptions after reconnect
             def _on_ibkr_reconnect():
+                try:
+                    reconn_contract = get_contract()
+                    reconn_sym = getattr(reconn_contract, "localSymbol", None)
+                    if (
+                        isinstance(reconn_sym, str)
+                        and reconn_sym
+                        and active_future_info.get("name", "").upper()
+                        != reconn_sym.upper()
+                    ):
+                        async def _resync_on_reconnect():
+                            try:
+                                if await _sync_active_future_async(reconn_sym):
+                                    await manager.broadcast(
+                                        {
+                                            "type": "active_future_changed",
+                                            "future": dict(active_future_info),
+                                        }
+                                    )
+                            except Exception as ex:
+                                LOGGER.warning(
+                                    f"Failed to resync active future on reconnect ({reconn_sym}): {ex}"
+                                )
+
+                        asyncio.get_running_loop().create_task(
+                            _resync_on_reconnect()
+                        )
+                except Exception as ex:
+                    LOGGER.warning(
+                        f"Error checking contract on IBKR reconnect: {ex}"
+                    )
                 if ibkr_trading and hasattr(ibkr_trading, "_setup_trade_subscription"):
                     ibkr_trading._setup_trade_subscription(
                         on_change_callback=_on_order_change,
@@ -918,18 +1093,32 @@ def create_app(
     #             "tick_size": 0.25 }
     @app.get("/active_future")
     async def get_active_future():
+        ibkr_sym = (
+            getattr(getattr(ibkr_trading, "contract", None), "localSymbol", None)
+            if ibkr_trading is not None
+            else None
+        )
+        if (
+            isinstance(ibkr_sym, str)
+            and ibkr_sym
+            and active_future_info.get("name", "").upper() != ibkr_sym.upper()
+        ):
+            try:
+                await _sync_active_future_async(ibkr_sym)
+            except Exception as e:
+                LOGGER.warning("Could not re-sync active future to %s: %s", ibkr_sym, e)
+
         if not active_future_info:
             try:
-                raw_active = fetch_active_omxs30_future(target_name=ibkr_local_symbol)
-                flat_active = flatten_instrument_list(raw_active)
-                if flat_active:
-                    key, meta = next(iter(flat_active.items()))
-                    active_future_info.clear()
-                    active_future_info.update({"key": key, **meta})
-                    instrument_list.update(flat_active)
-                    LOGGER.info(
-                        f"Dynamically loaded active future: {key} ({meta.get('name', '')})"
+                target_sym = (
+                    ibkr_sym if (isinstance(ibkr_sym, str) and ibkr_sym) else None
+                )
+                if not target_sym:
+                    loop = asyncio.get_running_loop()
+                    target_sym = await loop.run_in_executor(
+                        None, resolve_ibkr_local_symbol
                     )
+                await _sync_active_future_async(target_sym)
             except Exception as e:
                 LOGGER.warning("Could not dynamically fetch active future: %s", e)
 
@@ -1498,6 +1687,27 @@ def create_app(
                 detail="Daily loss limit reached. New orders cannot be created.",
             )
 
+    def _require_matching_contract(instrument_id: str | None) -> None:
+        """Raise 409 if the chart's instrumentId does not match IBKR's active contract."""
+        if not instrument_id or ibkr_trading is None:
+            return
+        contract_sym = getattr(
+            getattr(ibkr_trading, "contract", None), "localSymbol", None
+        )
+        if (
+            isinstance(contract_sym, str)
+            and contract_sym
+            and instrument_id.upper() != contract_sym.upper()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Contract mismatch: chart is showing {instrument_id.upper()} "
+                    f"but IBKR is trading {contract_sym.upper()}. "
+                    "Please reload the page to sync with IBKR."
+                ),
+            )
+
     # ── IBKR stop/market/cancel endpoints (mirror /trade/* but use ibkr_trading) ──
 
     @app.post("/ibkr/market_buy")
@@ -1510,6 +1720,7 @@ def create_app(
         percentage = body.get("percentage")
         if not instrument_id:
             raise HTTPException(status_code=400, detail="instrumentId required")
+        _require_matching_contract(instrument_id)
         try:
             num_contracts = int(percentage) if percentage is not None else None
             order = await ibkr_trading.place_market_buy(
@@ -1529,6 +1740,7 @@ def create_app(
         percentage = body.get("percentage")
         if not instrument_id:
             raise HTTPException(status_code=400, detail="instrumentId required")
+        _require_matching_contract(instrument_id)
         try:
             num_contracts = int(percentage) if percentage is not None else None
             order = await ibkr_trading.place_market_sell(
@@ -1578,6 +1790,7 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="instrumentId and percentage required"
             )
+        _require_matching_contract(instrument_id)
         try:
             res = await ibkr_trading.schedule_buy_stop(instrument_id, percentage)
         except Exception as e:
@@ -1596,6 +1809,7 @@ def create_app(
             raise HTTPException(
                 status_code=400, detail="instrumentId and percentage required"
             )
+        _require_matching_contract(instrument_id)
         try:
             res = await ibkr_trading.late_buy_stop(instrument_id, percentage)
         except Exception as e:
@@ -1612,6 +1826,7 @@ def create_app(
         percentage = body.get("percentage")
         if not instrument_id:
             raise HTTPException(status_code=400, detail="instrumentId required")
+        _require_matching_contract(instrument_id)
         try:
             num_contracts = int(percentage) if percentage is not None else None
             res = await ibkr_trading.schedule_sell_stop(
@@ -1631,6 +1846,7 @@ def create_app(
         percentage = body.get("percentage")
         if not instrument_id:
             raise HTTPException(status_code=400, detail="instrumentId required")
+        _require_matching_contract(instrument_id)
         try:
             num_contracts = int(percentage) if percentage is not None else None
             res = await ibkr_trading.late_sell_stop(
@@ -1885,6 +2101,7 @@ def create_app(
         _require_ibkr()
         _require_daily_loss_limit_not_reached()
         body = await req.json()
+        _require_matching_contract(body.get("instrumentId"))
         LOGGER.info(f"ibkr_place_breakout_stop_oca received: {body}")
         volume = body.get("volume")
         high_price = body.get("highPrice")
@@ -1939,6 +2156,7 @@ def create_app(
         _require_ibkr()
         _require_daily_loss_limit_not_reached()
         body = await req.json()
+        _require_matching_contract(body.get("instrumentId"))
         volume = body.get("volume")
         price = body.get("price")
         if volume is None or price is None:
@@ -1957,6 +2175,7 @@ def create_app(
         _require_ibkr()
         _require_daily_loss_limit_not_reached()
         body = await req.json()
+        _require_matching_contract(body.get("instrumentId"))
         volume = body.get("volume")
         price = body.get("price")
         if volume is None or price is None:
@@ -1975,6 +2194,7 @@ def create_app(
         _require_ibkr()
         _require_daily_loss_limit_not_reached()
         body = await req.json()
+        _require_matching_contract(body.get("instrumentId"))
         volume = body.get("volume")
         price = body.get("price")
         if volume is None or price is None:
@@ -1993,6 +2213,7 @@ def create_app(
         _require_ibkr()
         _require_daily_loss_limit_not_reached()
         body = await req.json()
+        _require_matching_contract(body.get("instrumentId"))
         volume = body.get("volume")
         price = body.get("price")
         if volume is None or price is None:

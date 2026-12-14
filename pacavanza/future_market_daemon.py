@@ -54,6 +54,7 @@ class FutureMarketCollector(BaseMarketCollector):
         from pacavanza.modules.ibkr_client_instance import resolve_ibkr_local_symbol
 
         ibkr_local_symbol = resolve_ibkr_local_symbol()
+        self._ibkr_resolved = bool(ibkr_local_symbol)
         if ibkr_local_symbol:
             LOGGER.info(f"Resolved IBKR active future: {ibkr_local_symbol}")
         else:
@@ -63,6 +64,36 @@ class FutureMarketCollector(BaseMarketCollector):
 
         active_future = fetch_active_omxs30_future(target_name=ibkr_local_symbol)
         super().__init__(interval_seconds, instrument_list=active_future, **kwargs)
+
+    def _extra_tasks(self, loop):
+        if not self._ibkr_resolved:
+            return [loop.create_task(self._watch_ibkr_contract_sync())]
+        return []
+
+    async def _watch_ibkr_contract_sync(self):
+        """If IBKR was unreachable at startup, poll until resolved and restart on mismatch."""
+        from pacavanza.modules.ibkr_client_instance import resolve_ibkr_local_symbol
+
+        while not self._shutting_down:
+            await asyncio.sleep(30)
+            if self._shutting_down:
+                break
+            resolved = await asyncio.to_thread(resolve_ibkr_local_symbol)
+            if not resolved:
+                continue
+            self._ibkr_resolved = True
+            current_names = {
+                info.get("name", "").upper()
+                for info in self.instrument_list.values()
+                if isinstance(info, dict) and info.get("name")
+            }
+            if resolved.upper() not in current_names:
+                self.logger.warning(
+                    f"IBKR active contract is {resolved}, but collector is streaming "
+                    f"{sorted(current_names)}. Shutting down collector for clean restart."
+                )
+                asyncio.create_task(self._shutdown(self._loop, "contract_mismatch"))
+            break
 
     def _init_price_tracking(self):
         self.last_buy_price = {sid: None for sid in self.instrument_ids}

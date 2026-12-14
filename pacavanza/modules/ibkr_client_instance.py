@@ -6,8 +6,8 @@ Unified IBKR client instance management (process-local singleton).
 Provides:
   - resolve_ibkr_local_symbol()  – quick sync connect/qualify/disconnect
                                     to resolve the active future's localSymbol.
-                                    Uses clientId+1 to avoid clashing with
-                                    the persistent connection.
+                                    Uses a randomized ephemeral clientId with
+                                    retries to avoid clashing across processes.
   - init_ibkr_async()            – async connect + qualify for use inside
                                     an asyncio event loop (e.g. Uvicorn lifespan).
   - ensure_connected_async()     – reconnect with exponential backoff
@@ -23,6 +23,8 @@ process gets its own memory space and therefore its own singleton instance.
 
 import asyncio
 import logging
+import random
+import time
 from typing import Callable, List, Optional, Tuple
 
 from ib_async import IB, ContFuture
@@ -51,39 +53,67 @@ _reconnect_callbacks: List[Callable] = []
 # ─────────────────────────────────────────────────────────────────────────
 
 
+def _generate_ephemeral_client_id() -> int:
+    """Return a randomized clientId in [10000, 99999] distinct from IBKR_CLIENT_ID."""
+    while True:
+        cid = random.randint(10000, 99999)
+        if cid != IBKR_CLIENT_ID:
+            return cid
+
+
 def resolve_ibkr_local_symbol(
     symbol: str = "OMXS30",
     exchange: str = "OMS",
-    timeout: float = 2.0,
+    timeout: float = 4.0,
+    client_id: Optional[int] = None,
+    max_retries: int = 3,
+    retry_delay: float = 0.5,
 ) -> Optional[str]:
     """
     Open a short-lived synchronous IB connection, qualify the continuous
     future contract, extract its ``localSymbol`` (e.g. ``OMXS30F5``), and
     disconnect immediately.
 
-    Uses ``IBKR_CLIENT_ID + 1`` so it never clashes with the persistent
-    connection held by the backend.
+    Uses a randomized ephemeral ``clientId`` (with retries) so concurrent
+    daemons starting together never collide on a shared clientId.
 
     Returns the localSymbol string, or *None* on failure.
     """
-    ib = IB()
-    try:
-        ib.connect(IBKR_HOST, IBKR_PORT, clientId=IBKR_CLIENT_ID + 1, timeout=timeout)
-        c = ContFuture(symbol, exchange)
-        ib.qualifyContracts(c)
-        local_symbol = c.localSymbol
-        ib.disconnect()
-        LOGGER.info(f"Resolved IBKR local symbol: {local_symbol}")
-        return local_symbol
-    except Exception as e:
-        LOGGER.warning(
-            f"Failed to resolve IBKR local symbol (fallback to Avanza roll logic): {e}"
+    last_err: Optional[Exception] = None
+    for attempt in range(max_retries):
+        cid = (
+            client_id
+            if (client_id is not None and attempt == 0 and client_id != IBKR_CLIENT_ID)
+            else _generate_ephemeral_client_id()
         )
+        ib = IB()
         try:
-            ib.disconnect()
-        except Exception:
-            pass
-        return None
+            ib.connect(IBKR_HOST, IBKR_PORT, clientId=cid, timeout=timeout)
+            c = ContFuture(symbol, exchange)
+            ib.qualifyContracts(c)
+            local_symbol = c.localSymbol
+            if local_symbol:
+                LOGGER.info(f"Resolved IBKR local symbol: {local_symbol} (clientId={cid})")
+                return local_symbol
+        except Exception as e:
+            last_err = e
+            LOGGER.warning(
+                f"Attempt {attempt + 1}/{max_retries} failed to resolve IBKR local symbol "
+                f"(clientId={cid}): {e!r}"
+            )
+            if attempt < max_retries - 1:
+                time.sleep(retry_delay)
+        finally:
+            try:
+                ib.disconnect()
+            except Exception:
+                pass
+
+    LOGGER.warning(
+        f"Failed to resolve IBKR local symbol after {max_retries} attempts "
+        f"(fallback to Avanza roll logic): {last_err!r}"
+    )
+    return None
 
 
 # ─────────────────────────────────────────────────────────────────────────

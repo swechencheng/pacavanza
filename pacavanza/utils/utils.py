@@ -1,6 +1,7 @@
 import tempfile
 import os
 import json
+import logging
 
 
 def save_json_atomic(path: str, obj):
@@ -111,7 +112,7 @@ def fetch_active_omxs30_future(
             "callIndicators": [],
         },
         "offset": 0,
-        "limit": 20,
+        "limit": 50,
         "sortBy": {"field": "strikePrice", "order": "desc"},
     }
 
@@ -145,12 +146,25 @@ def fetch_active_omxs30_future(
 
     active_future = None
     if target_name:
+        target_upper = target_name.upper()
         for f in valid_futures:
-            if f["name"].upper() == target_name.upper():
+            if f.get("name", "").upper() == target_upper:
                 active_future = f
                 break
         if not active_future:
-            # Fallback if target_name not found
+            for f in futures:
+                if f.get("name", "").upper() == target_upper:
+                    active_future = f
+                    break
+        if not active_future:
+            available = [f.get("name") for f in valid_futures]
+            logging.getLogger(__name__).warning(
+                "Target OMXS30 contract %s not found in Avanza futures (available=%s); "
+                "falling back to %s",
+                target_name,
+                available,
+                valid_futures[0].get("name") if valid_futures else None,
+            )
             active_future = valid_futures[0]
     else:
         # Apply roll-window: if the front month expires within roll_days_before_expiry
