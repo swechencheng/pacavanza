@@ -68,3 +68,25 @@ Avanza's SSE trade feed sends an `initialSubscription` dump of recent fulfilled 
 - `future_market_daemon.py` filters out any trades tagged with `initialSubscription` or `cancelled`.
 - Trades are tracked per `tradeId` using an incremental volume delta ($\Delta = V_{\text{new}} - V_{\text{prev}}$), ensuring partial execution updates only accumulate their newly executed contracts.
 - Completed bars are periodically cross-referenced and reconciled with Avanza's official chart history (`fetch_avanza_chart_history`) to maintain authoritative volume integrity.
+
+### 5. Last Bar Stored Several Times After Days Without Trading (Resolved)
+
+**Previous Symptom:**
+After a weekend or holiday the collector's history (`ohlc_<instrument>.json`) held the last bar of the previous session two or more times: Avanza's official copy plus one local copy per restart. When the copies were merged on the next trading day, a local copy replaced the official bar.
+
+**Root Cause:**
+Every stop appends the bar in progress to the history file, stamped with the time of the save, and every start restores that bar as the bar in progress from `ohlc_current_<instrument>.json`. The start also loaded the appended copy as a completed bar, and the next stop appended another one. Only a sync that got data from Avanza merged them.
+
+**Resolution:**
+At a start, the copy of the bar that is restored as the bar in progress is no longer loaded as a completed bar, and a save no longer appends that bar when the archive already holds a bar with the same start time (Avanza's finished copy). The repeated copies in an existing file disappear at the next start. A single copy that an earlier restart left as the only entry of its bar stays, with the time of that save as its end, until it leaves the 30-day history.
+
+### 6. Unfinished Avanza Bars Filed as History (Resolved)
+
+**Previous Symptom:**
+Not observed in the live logs; reproduced in a test. If Avanza's price chart returned the bar that was still in progress, the reconciliation filed that early snapshot as a completed bar. The local bar was then not archived when it ended, and the snapshot was published as the completed bar until the next reconciliation corrected it.
+
+**Root Cause:**
+The reconciliation after a bar completes and the sync at startup took every bar from Avanza's answer. The `/history` endpoint already ignored bars that had not ended.
+
+**Resolution:**
+Both now ignore bars whose interval has not ended yet.

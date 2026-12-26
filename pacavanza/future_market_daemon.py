@@ -343,6 +343,16 @@ class FutureMarketCollector(BaseMarketCollector):
         )
         asyncio.create_task(self._reconcile_history_after_completion(instrument_id))
 
+    @staticmethod
+    def _finished_bars(bars):
+        """
+        Avanza's price chart may include a bar whose interval has not ended.
+        Filed as history, it would keep the local bar out of the archive when
+        that bar completes (InstrumentData archives one bar per start time).
+        """
+        now = datetime.now(timezone.utc)
+        return [bar for bar in bars if bar["end_time"] <= now]
+
     async def _reconcile_history_after_completion(self, sid: str):
         # Wait 10 seconds for Avanza to finalize the closed bar in its price-chart API
         await asyncio.sleep(10)
@@ -366,6 +376,7 @@ class FutureMarketCollector(BaseMarketCollector):
                 open_str=open_str,
                 close_str=close_str,
             )
+            new_bars = self._finished_bars(new_bars)
             if not new_bars:
                 return
 
@@ -494,6 +505,7 @@ class FutureMarketCollector(BaseMarketCollector):
                     open_str=open_str,
                     close_str=close_str,
                 )
+                new_bars = self._finished_bars(new_bars)
 
                 if not new_bars:
                     self.logger.warning(

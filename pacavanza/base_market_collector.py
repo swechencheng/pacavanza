@@ -29,6 +29,14 @@ from .modules.instrument_data import InstrumentData
 from .utils.utils import save_json_atomic, flatten_instrument_list
 
 
+def _is_whole_bar(bar, interval_seconds):
+    """
+    False for the copy of a bar in progress that force_save_instrument appends
+    to the history file: that copy ends at the time of the save.
+    """
+    return bar["end_time"] - bar["start_time"] == timedelta(seconds=interval_seconds)
+
+
 class BaseMarketCollector:
     """
     Abstract base for SSE-based market collectors.
@@ -489,6 +497,14 @@ class BaseMarketCollector:
                 }
                 with sd.lock:
                     sd.current_bars[sid] = curr
+                    # The history file holds a copy of this bar as well (see
+                    # force_save_instrument). It is in progress, not completed.
+                    sd.completed_ohlc[sid] = [
+                        b
+                        for b in sd.completed_ohlc[sid]
+                        if b["start_time"] != start
+                        or _is_whole_bar(b, sd.interval_seconds)
+                    ]
                 self.logger.info(f"[{sid}] Restored in-progress bar from {snap_file}")
             except FileNotFoundError:
                 pass
@@ -683,7 +699,10 @@ class BaseMarketCollector:
                         curr_copy["start_time"] = curr_copy["start_time"].replace(
                             tzinfo=timezone.utc
                         )
-                    bars.append(curr_copy)
+                    # One entry per start time: the archive may already hold
+                    # this bar, e.g. Avanza's finished copy of a restored one.
+                    if not bars or curr_copy["start_time"] > bars[-1]["start_time"]:
+                        bars.append(curr_copy)
 
             data = []
             for b in bars:

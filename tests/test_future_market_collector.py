@@ -9,6 +9,7 @@ request and the wait before it, and the files force_save_instrument writes.
 """
 
 import asyncio
+import io
 import json
 import unittest
 from unittest.mock import MagicMock, patch
@@ -63,6 +64,19 @@ def trade(trade_id, price, volume, when, **flags):
         "dealTime": epoch_ms(when),
         "cancelled": False,
         **flags,
+    }
+
+
+def as_saved(bar, saved_at=None):
+    """
+    A bar as the collector writes it to disk. With saved_at: the copy of the bar
+    in progress that a save appends to the history file, which carries the time
+    of the save as its end.
+    """
+    return {
+        **bar,
+        "start_time": bar["start_time"].isoformat(),
+        "end_time": (saved_at or bar["end_time"]).isoformat(),
     }
 
 
@@ -135,8 +149,8 @@ class CollectorTestCase(unittest.TestCase):
         self.redis = RecordingRedis()
         self.collector._redis = self.redis
 
-    def replace(self, target, replacement):
-        self.enterContext(patch(target, replacement))
+    def replace(self, target, replacement, **options):
+        self.enterContext(patch(target, replacement, **options))
 
     async def skip_wait(self, seconds):
         self.outside_calls.append(("wait", seconds))
@@ -484,6 +498,76 @@ class TestHistoryReconciliation(CollectorTestCase):
             [at(7, 30), at(7, 10, day=13)],
         )
 
+    def test_bar_avanza_has_not_finished_is_left_out(self):
+        """Avanza's chart also lists the bar still in progress: not history yet."""
+        self.pin_clock(at(7, 7))
+        self.archive_locally(
+            five_minute_bar(at(7, 0), 3250.0, 3255.0, 3248.0, 3252.0, 10)
+        )
+        self.official_history = [
+            five_minute_bar(at(7, 0), 3250.0, 3256.0, 3247.5, 3252.0, 45.0),
+            five_minute_bar(at(7, 5), 3252.0, 3252.5, 3252.0, 3252.5, 3.0),
+        ]
+
+        self.reconcile()
+
+        self.assertEqual(
+            self.archive(),
+            [five_minute_bar(at(7, 0), 3250.0, 3256.0, 3247.5, 3252.0, 45.0)],
+        )
+        (correction,) = self.published("history_correction")
+        self.assertEqual(
+            [bar["start_time"] for bar in correction["bars"]],
+            ["2026-10-12T07:00:00+00:00"],
+        )
+
+    def test_startup_sync_leaves_out_the_bar_avanza_has_not_finished(self):
+        self.pin_clock(at(7, 7))
+        self.archive_locally(
+            five_minute_bar(at(7, 0), 3250.0, 3255.0, 3248.0, 3252.0, 10)
+        )
+        self.official_history = [
+            five_minute_bar(at(7, 0), 3250.0, 3256.0, 3247.5, 3252.0, 45.0),
+            five_minute_bar(at(7, 5), 3252.0, 3252.5, 3252.0, 3252.5, 3.0),
+        ]
+
+        self.collector._sync_avanza_history()
+
+        self.assertEqual(
+            self.archive(),
+            [five_minute_bar(at(7, 0), 3250.0, 3256.0, 3247.5, 3252.0, 45.0)],
+        )
+
+    def test_bar_avanza_listed_early_completes_with_its_own_trades(self):
+        """
+        What leaving it out prevents: Avanza's first seconds of a bar were filed
+        as that bar, and published as the completed bar when it ended.
+        """
+        self.pin_clock(at(7, 5, 20))  # when the 07:00 bar is reconciled
+        self.official_history = [
+            five_minute_bar(at(7, 0), 3250.0, 3250.0, 3250.0, 3250.0, 10.0),
+            five_minute_bar(at(7, 5), 3252.0, 3252.0, 3252.0, 3252.0, 3.0),
+        ]
+        self.deliver_trade(trade("T1", 3250.0, 10, at(7, 1)))
+        self.deliver_trade(trade("T2", 3252.0, 3, at(7, 5, 10)))  # 07:00 completes
+        self.deliver_trade(trade("T3", 3260.0, 47, at(7, 9, 30)))
+
+        self.official_history = []  # Avanza has nothing for the next round
+        self.deliver_trade(trade("T4", 3259.0, 1, at(7, 10, 2)))  # 07:05 completes
+
+        self.assertEqual(
+            self.published("completed")[-1]["bar"],
+            {
+                "start_time": "2026-10-12T07:05:00+00:00",
+                "end_time": "2026-10-12T07:10:00+00:00",
+                "open": 3252.0,
+                "high": 3260.0,
+                "low": 3252.0,
+                "close": 3260.0,
+                "volume": 50,
+            },
+        )
+
     def test_corrected_bars_are_saved_and_published_as_a_history_correction(self):
         self.archive_locally(
             five_minute_bar(at(7, 0), 3250.0, 3255.0, 3248.0, 3252.0, 10),
@@ -567,6 +651,134 @@ class TestHistoryReconciliation(CollectorTestCase):
             [45.0],
         )
         self.assertEqual([bar["volume"] for bar in self.archive()], [45.0])
+
+
+class TestHistoryFile(CollectorTestCase):
+    """
+    What survives a restart. A save appends the bar in progress to the history
+    file, stamped with the time of the save, and a start restores that bar as
+    the bar in progress: the copy in the file is not a completed bar.
+    """
+
+    def files_on_disk(self, history, in_progress):
+        """Let the collector find these two files where it reads them at a start."""
+        contents = {
+            f"ohlc_{INSTRUMENT}.json": json.dumps(history),
+            f"ohlc_current_{INSTRUMENT}.json": json.dumps(in_progress),
+        }
+
+        def open_file(path, mode):
+            if mode != "r" or path not in contents:
+                raise FileNotFoundError(path)
+            return io.StringIO(contents[path])
+
+        self.replace("pacavanza.base_market_collector.open", open_file, create=True)
+
+    def test_last_bar_of_the_session_is_restored_once(self):
+        """The evening stop saved it hours after it ended; the next start reads it."""
+        finished = five_minute_bar(at(15, 35), 3370.0, 3372.0, 3369.0, 3371.0, 35.0)
+        local = five_minute_bar(at(15, 40), 3375.0, 3375.75, 3370.8, 3370.81, 2025)
+        self.files_on_disk(
+            history=[as_saved(finished), as_saved(local, saved_at=at(21, 0))],
+            in_progress=as_saved(local),
+        )
+        self.pin_clock(at(6, 0, day=13))
+
+        self.collector.load_all_ohlc_from_disk()
+
+        self.assertEqual(self.archive(), [finished])
+        self.assertEqual(self.current_bar(), local)
+
+    def test_start_keeps_one_copy_of_the_last_bar_of_the_session(self):
+        """Two stops on days without trading, each of which added a copy."""
+        finished = five_minute_bar(at(15, 35), 3370.0, 3372.0, 3369.0, 3371.0, 35.0)
+        official = five_minute_bar(at(15, 40), 3371.0, 3375.75, 3370.75, 3372.0, 21.0)
+        local = five_minute_bar(at(15, 40), 3375.0, 3375.75, 3370.8, 3370.81, 2025)
+        self.files_on_disk(
+            history=[
+                as_saved(finished),
+                as_saved(official),  # filed by the sync of the next morning
+                as_saved(local, saved_at=at(21, 0, day=13)),
+                as_saved(local, saved_at=at(21, 0, day=14)),
+            ],
+            in_progress=as_saved(local),
+        )
+        self.pin_clock(at(6, 0, day=15))
+
+        self.collector.load_all_ohlc_from_disk()
+
+        self.assertEqual(self.archive(), [finished, official])
+        self.assertEqual(self.current_bar(), local)
+
+    def test_bar_restored_as_in_progress_is_not_also_a_completed_bar(self):
+        """A restart in the middle of a bar, which then trades on to its end."""
+        finished = five_minute_bar(at(7, 25), 3250.0, 3255.0, 3248.0, 3252.0, 180)
+        local = five_minute_bar(at(7, 30), 3252.0, 3254.0, 3251.0, 3253.0, 40)
+        self.files_on_disk(
+            history=[as_saved(finished), as_saved(local, saved_at=at(7, 32, 10))],
+            in_progress=as_saved(local),
+        )
+        self.pin_clock(at(7, 33))
+
+        self.collector.load_all_ohlc_from_disk()
+        self.assertEqual(self.archive(), [finished])
+
+        self.deliver_trade(trade("T1", 3256.0, 12, at(7, 34)))
+        self.deliver_trade(trade("T2", 3257.0, 1, at(7, 35, 1)))
+        self.assertEqual(
+            self.archive(),
+            [finished, five_minute_bar(at(7, 30), 3252.0, 3256.0, 3251.0, 3256.0, 52)],
+        )
+
+    def test_save_appends_the_bar_in_progress_to_the_history(self):
+        finished = five_minute_bar(at(7, 25), 3250.0, 3255.0, 3248.0, 3252.0, 180)
+        local = five_minute_bar(at(7, 30), 3252.0, 3254.0, 3251.0, 3253.0, 40)
+        self.instrument_data.completed_ohlc[INSTRUMENT] = [finished]
+        self.instrument_data.current_bars[INSTRUMENT] = local
+        expected = {
+            f"ohlc_{INSTRUMENT}.json": [
+                as_saved(finished),
+                as_saved(local, saved_at=at(7, 32, 10)),
+            ],
+            f"ohlc_current_{INSTRUMENT}.json": as_saved(local),
+        }
+        self.pin_clock(at(7, 32, 10))
+
+        self.collector.force_save_instrument(INSTRUMENT)
+
+        self.assertEqual(dict(self.saved_files), expected)
+
+    def test_save_adds_no_copy_of_a_bar_the_history_already_holds(self):
+        """After the morning sync the archive holds Avanza's copy of that bar."""
+        official = five_minute_bar(at(15, 40), 3371.0, 3375.75, 3370.75, 3372.0, 21.0)
+        local = five_minute_bar(at(15, 40), 3375.0, 3375.75, 3370.8, 3370.81, 2025)
+        self.instrument_data.completed_ohlc[INSTRUMENT] = [official]
+        self.instrument_data.current_bars[INSTRUMENT] = local
+        expected = {
+            f"ohlc_{INSTRUMENT}.json": [as_saved(official)],
+            f"ohlc_current_{INSTRUMENT}.json": as_saved(local),
+        }
+        self.pin_clock(at(6, 0, day=13))
+
+        self.collector.force_save_instrument(INSTRUMENT)
+
+        self.assertEqual(dict(self.saved_files), expected)
+
+    def test_save_adds_no_copy_of_a_bar_older_than_the_history(self):
+        """A restart that outlasted the restored bar: Avanza has filed later ones."""
+        later = five_minute_bar(at(7, 35), 3253.0, 3257.0, 3252.0, 3256.0, 90.0)
+        restored = five_minute_bar(at(7, 30), 3252.0, 3254.0, 3251.0, 3253.0, 40)
+        self.instrument_data.completed_ohlc[INSTRUMENT] = [later]
+        self.instrument_data.current_bars[INSTRUMENT] = restored
+        expected = {
+            f"ohlc_{INSTRUMENT}.json": [as_saved(later)],
+            f"ohlc_current_{INSTRUMENT}.json": as_saved(restored),
+        }
+        self.pin_clock(at(7, 41))
+
+        self.collector.force_save_instrument(INSTRUMENT)
+
+        self.assertEqual(dict(self.saved_files), expected)
 
 
 if __name__ == "__main__":
