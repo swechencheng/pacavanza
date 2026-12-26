@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from pacavanza.indicators.indicators import (
     calculate_volume_sma,
@@ -9,6 +9,23 @@ from pacavanza.indicators.indicators import (
     calculate_cumulative_rvol,
     incremental_cumulative_rvol_update,
 )
+from pacavanza.modules.instrument_data import InstrumentData
+
+
+def pin_module_clock(test_case, module_name, instant):
+    """Freeze datetime.now() as the named module sees it, until the test ends."""
+
+    class PinnedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # Same contract as datetime.now: aware in tz, naive local time without.
+            if tz is None:
+                return instant.astimezone().replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    patcher = patch(f"{module_name}.datetime", PinnedDateTime)
+    patcher.start()
+    test_case.addCleanup(patcher.stop)
 
 
 def pin_instrument_data_clock(test_case, instant):
@@ -21,18 +38,25 @@ def pin_instrument_data_clock(test_case, instant):
     those timestamps first; otherwise its bars are trimmed away as soon as the
     real date has moved past that window.
     """
+    pin_module_clock(test_case, "pacavanza.modules.instrument_data", instant)
 
-    class PinnedDateTime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            # Same contract as datetime.now: aware in tz, naive local time without.
-            if tz is None:
-                return instant.astimezone().replace(tzinfo=None)
-            return instant.astimezone(tz)
 
-    patcher = patch("pacavanza.modules.instrument_data.datetime", PinnedDateTime)
-    patcher.start()
-    test_case.addCleanup(patcher.stop)
+def at(hour, minute, second=0, day=12):
+    """A UTC instant on Monday 2026-10-12, or on another day of that October."""
+    return datetime(2026, 10, day, hour, minute, second, tzinfo=timezone.utc)
+
+
+def five_minute_bar(start, open_, high, low, close, volume):
+    """A 5-minute bar as InstrumentData keeps it."""
+    return {
+        "start_time": start,
+        "end_time": start + timedelta(minutes=5),
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+    }
 
 
 class TestVolumeIndicators(unittest.TestCase):
@@ -145,8 +169,6 @@ class TestVolumeIndicators(unittest.TestCase):
         self.assertAlmostEqual(ratio, 2.0)
 
     def test_instrument_data_trade_volume_aggregation(self):
-        from pacavanza.modules.instrument_data import InstrumentData
-
         # On the live feed a trade's timestamp is "now", so pin the wall clock to
         # the last trade below. Unpinned, these fixed dates are older than the
         # default 30-day history window and the completed bar is trimmed at once.
@@ -204,8 +226,6 @@ class TestVolumeIndicators(unittest.TestCase):
         When a bar completes it is archived, and every archived bar that ended
         more than max_history_hours ago is dropped.
         """
-        from pacavanza.modules.instrument_data import InstrumentData
-
         id_data = InstrumentData(
             interval_seconds=300, instrument_id="OMXS306J", max_history_hours=24
         )
@@ -234,125 +254,162 @@ class TestVolumeIndicators(unittest.TestCase):
         trade_at(utc(15, 8, 0))
         self.assertEqual(archived_bar_starts(), [])
 
-    def test_history_reconciliation_merging(self):
-        from pacavanza.modules.instrument_data import InstrumentData
 
-        id_data = InstrumentData(interval_seconds=300, instrument_id="OMXS306J")
-        t1 = datetime(2026, 10, 12, 7, 0, 0, tzinfo=timezone.utc)
-        t2 = datetime(2026, 10, 12, 7, 5, 0, tzinfo=timezone.utc)
+class TestInstrumentDataQuotes(unittest.TestCase):
+    """
+    InstrumentData.update_ohlc_bar, the path every quote takes. It builds the
+    prices of a bar; the traded volume arrives separately through add_trade.
+    """
 
-        # Bar completed with partial/missing volume (e.g. 10)
-        id_data.completed_ohlc["OMXS306J"].append(
-            {
-                "start_time": t1,
-                "end_time": t2,
-                "open": 3250.0,
-                "high": 3255.0,
-                "low": 3248.0,
-                "close": 3252.0,
-                "volume": 10,
-            }
+    INSTRUMENT = "OMXS306J"
+
+    def setUp(self):
+        # On the live feed a quote's timestamp is "now": pin the wall clock next
+        # to the fixed timestamps below, so completed bars stay in the archive.
+        pin_instrument_data_clock(self, at(7, 30))
+        self.data = InstrumentData(interval_seconds=300, instrument_id=self.INSTRUMENT)
+
+    def current_bar(self):
+        return self.data.current_bars[self.INSTRUMENT]
+
+    def archive(self):
+        return self.data.completed_ohlc[self.INSTRUMENT]
+
+    def test_quotes_within_one_bar_track_open_high_low_close(self):
+        self.data.update_ohlc_bar(3250.0, at(7, 1, 10))
+        self.assertEqual(
+            self.current_bar(),
+            five_minute_bar(at(7, 0), 3250.0, 3250.0, 3250.0, 3250.0, 0),
         )
 
-        # Official Avanza history returns official volume 45
-        official_bars = [
-            {
-                "start_time": t1,
-                "end_time": t2,
-                "open": 3250.0,
-                "high": 3256.0,
-                "low": 3247.5,
-                "close": 3252.0,
-                "volume": 45.0,
-            }
-        ]
+        self.data.update_ohlc_bar(3255.5, at(7, 2))  # a new high
+        self.data.update_ohlc_bar(3247.25, at(7, 3))  # a new low
+        self.data.update_ohlc_bar(3251.0, at(7, 4, 59))  # inside the range
+        self.assertEqual(
+            self.current_bar(),
+            five_minute_bar(at(7, 0), 3250.0, 3255.5, 3247.25, 3251.0, 0),
+        )
+        self.assertEqual(self.archive(), [])
 
-        # Reconcile logic
-        with id_data.lock:
-            local_bars = id_data.completed_ohlc["OMXS306J"]
-            merged = {b["start_time"]: b for b in local_bars}
-            for b in official_bars:
-                merged[b["start_time"]] = b
-            id_data.completed_ohlc["OMXS306J"] = sorted(
-                merged.values(), key=lambda x: x["start_time"]
-            )
+    def test_quote_at_the_bar_end_archives_the_bar_and_opens_the_next(self):
+        self.data.update_ohlc_bar(3250.0, at(7, 1))
+        self.data.update_ohlc_bar(3255.0, at(7, 3))
 
-        self.assertEqual(len(id_data.completed_ohlc["OMXS306J"]), 1)
-        self.assertEqual(id_data.completed_ohlc["OMXS306J"][0]["volume"], 45.0)
-        self.assertEqual(id_data.completed_ohlc["OMXS306J"][0]["high"], 3256.0)
+        # A bar covers [start, end): the quote stamped 07:05:00 exactly belongs
+        # to the next bar.
+        self.data.update_ohlc_bar(3252.0, at(7, 5))
+        self.assertEqual(
+            self.archive(),
+            [five_minute_bar(at(7, 0), 3250.0, 3255.0, 3250.0, 3255.0, 0)],
+        )
+        self.assertEqual(
+            self.current_bar(),
+            five_minute_bar(at(7, 5), 3252.0, 3252.0, 3252.0, 3252.0, 0),
+        )
 
-    def test_trade_sse_deduplication_and_incremental_volume(self):
+        # After a quiet spell the next bar starts on the 5-minute grid at the
+        # quote's own time; the intervals without a quote get no bar.
+        self.data.update_ohlc_bar(3249.0, at(7, 21, 30))
+        self.assertEqual(
+            [bar["start_time"] for bar in self.archive()], [at(7, 0), at(7, 5)]
+        )
+        self.assertEqual(
+            self.current_bar(),
+            five_minute_bar(at(7, 20), 3249.0, 3249.0, 3249.0, 3249.0, 0),
+        )
+
+    def test_volume_given_with_a_quote_accumulates_in_the_bar(self):
+        self.data.update_ohlc_bar(3250.0, at(7, 1), volume=5)
+        self.data.update_ohlc_bar(3251.0, at(7, 2), volume=10)
+        self.data.update_ohlc_bar(3252.0, at(7, 3))  # no volume given: adds none
+        self.assertEqual(self.current_bar()["volume"], 15)
+
+        self.data.update_ohlc_bar(3253.0, at(7, 5, 30), volume=7)
+        self.assertEqual([bar["volume"] for bar in self.archive()], [15])
+        self.assertEqual(self.current_bar()["volume"], 7)
+
+    def test_quotes_and_trades_build_the_same_bar(self):
+        self.data.update_ohlc_bar(3250.0, at(7, 1))
+        self.data.add_trade(price=3251.0, volume=5, timestamp=at(7, 1, 30))
+        self.data.update_ohlc_bar(3249.0, at(7, 2))
+        self.data.add_trade(price=3254.0, volume=10, timestamp=at(7, 3))
+        self.data.update_ohlc_bar(3252.5, at(7, 4))
+        # Prices come from both streams, volume from the trades alone.
+        first_bar = five_minute_bar(at(7, 0), 3250.0, 3254.0, 3249.0, 3252.5, 15)
+        self.assertEqual(self.current_bar(), first_bar)
+
+        # Whichever stream crosses the bar end first archives the bar, once.
+        self.data.add_trade(price=3253.0, volume=2, timestamp=at(7, 5, 10))
+        self.data.update_ohlc_bar(3253.5, at(7, 5, 20))
+        second_bar = five_minute_bar(at(7, 5), 3253.0, 3253.5, 3253.0, 3253.5, 2)
+        self.assertEqual(self.archive(), [first_bar])
+        self.assertEqual(self.current_bar(), second_bar)
+
+        self.data.update_ohlc_bar(3251.0, at(7, 10))
+        self.data.add_trade(price=3251.5, volume=4, timestamp=at(7, 10, 5))
+        self.assertEqual(self.archive(), [first_bar, second_bar])
+        self.assertEqual(
+            self.current_bar(),
+            five_minute_bar(at(7, 10), 3251.0, 3251.5, 3251.0, 3251.5, 4),
+        )
+
+    def test_bar_the_archive_already_holds_is_not_archived_again(self):
         """
-        Verify that multi-stage fill updates for the same tradeId (e.g. 2 -> 3 -> 4)
-        only contribute incremental volume (total 4), not the sum (2 + 3 + 4 = 9),
-        and that initialSubscription backlog and cancelled trades are ignored.
+        After a restart the last bar of the previous session is restored as the
+        bar in progress, while the startup sync has filed Avanza's finished copy
+        of it. When the restored bar ends, the archive keeps Avanza's copy and
+        gets no second one, which would count the volume twice.
         """
-        from pacavanza.modules.instrument_data import InstrumentData
-
-        id_data = InstrumentData(interval_seconds=300, instrument_id="OMXS306J")
-        seen_vols = {}
-
-        def process_trade(trade_dict):
-            if trade_dict.get("initialSubscription") is True:
-                return 0
-            if trade_dict.get("cancelled") is True:
-                return 0
-            trade_id = str(trade_dict.get("tradeId", ""))
-            raw_vol = float(trade_dict.get("volume", 0))
-            if trade_id:
-                prev_vol = seen_vols.get(trade_id, 0.0)
-                delta_vol = raw_vol - prev_vol
-                if delta_vol <= 0:
-                    return 0
-                seen_vols[trade_id] = raw_vol
-            else:
-                delta_vol = raw_vol
-            vol = int(delta_vol)
-            if vol > 0:
-                id_data.add_trade(
-                    price=float(trade_dict["price"]),
-                    volume=vol,
-                    timestamp=datetime(2026, 10, 12, 7, 1, 0, tzinfo=timezone.utc),
+        paths = {
+            "quote": lambda data: data.update_ohlc_bar(3253.0, at(7, 5, 1)),
+            "trade": lambda data: data.add_trade(3253.0, 2, at(7, 5, 1)),
+        }
+        for path, cross_the_bar_end in paths.items():
+            with self.subTest(path=path):
+                data = InstrumentData(
+                    interval_seconds=300, instrument_id=self.INSTRUMENT
                 )
-            return vol
+                data.update_ohlc_bar(3250.0, at(7, 1))
+                data.completed_ohlc[self.INSTRUMENT] = [
+                    five_minute_bar(at(7, 0), 3250.0, 3256.0, 3247.5, 3252.0, 45.0)
+                ]
 
-        # Stage 1: Initial subscription replay - MUST BE IGNORED
-        v0 = process_trade(
-            {
-                "tradeId": "T1",
-                "price": 3250.0,
-                "volume": 10.0,
-                "initialSubscription": True,
-            }
+                cross_the_bar_end(data)
+
+                self.assertEqual(
+                    data.completed_ohlc[self.INSTRUMENT],
+                    [five_minute_bar(at(7, 0), 3250.0, 3256.0, 3247.5, 3252.0, 45.0)],
+                )
+                self.assertEqual(
+                    data.current_bars[self.INSTRUMENT]["start_time"], at(7, 5)
+                )
+
+    def test_quote_path_drops_bars_older_than_max_history(self):
+        """The trim add_trade applies to the archive, on the quote path."""
+        data = InstrumentData(
+            interval_seconds=300, instrument_id=self.INSTRUMENT, max_history_hours=24
         )
-        self.assertEqual(v0, 0)
-        self.assertNotIn("OMXS306J", id_data.current_bars)
 
-        # Stage 2: Trade T2 fills in 3 messages: 2 -> 3 -> 4
-        v1 = process_trade({"tradeId": "T2", "price": 3251.0, "volume": 2.0})
-        self.assertEqual(v1, 2)
-        v2 = process_trade({"tradeId": "T2", "price": 3251.0, "volume": 3.0})
-        self.assertEqual(v2, 1)  # 3 - 2 = 1
-        v3 = process_trade({"tradeId": "T2", "price": 3251.0, "volume": 4.0})
-        self.assertEqual(v3, 1)  # 4 - 3 = 1
+        def quote_at(when):
+            # On the live feed a quote arrives when the wall clock reads its time.
+            pin_instrument_data_clock(self, when)
+            data.update_ohlc_bar(3250.0, when)
 
-        # Duplicate message replay of 4.0
-        v4 = process_trade({"tradeId": "T2", "price": 3251.0, "volume": 4.0})
-        self.assertEqual(v4, 0)
+        def archived_bar_starts():
+            return [bar["start_time"] for bar in data.completed_ohlc[self.INSTRUMENT]]
 
-        # Cancelled trade
-        v5 = process_trade(
-            {"tradeId": "T3", "price": 3250.0, "volume": 5.0, "cancelled": True}
-        )
-        self.assertEqual(v5, 0)
+        quote_at(at(7, 1))  # opens the 10-12 07:00 bar
+        quote_at(at(7, 31))  # completes it, opens the 10-12 07:30 bar
+        # A day later the 07:00 bar ended 24 h 15 min ago and the 07:30 bar
+        # 23 h 45 min ago: only the second is still inside the 24 hour window.
+        quote_at(at(7, 20, 1, day=13))  # completes the 07:30 bar
+        quote_at(at(7, 25, 1, day=13))  # completes the 10-13 07:20 bar
+        self.assertEqual(archived_bar_starts(), [at(7, 30), at(7, 20, day=13)])
 
-        # Another distinct trade T4 with 5.0
-        v6 = process_trade({"tradeId": "T4", "price": 3252.0, "volume": 5.0})
-        self.assertEqual(v6, 5)
-
-        # Total bar volume should be 4 (from T2) + 5 (from T4) = 9
-        current_bar = id_data.current_bars["OMXS306J"]
-        self.assertEqual(current_bar["volume"], 9)
+        # Two days without a quote: the bar that completes now is already older
+        # than the window, and so is everything archived before it.
+        quote_at(at(8, 0, day=15))
+        self.assertEqual(archived_bar_starts(), [])
 
 
 if __name__ == "__main__":
