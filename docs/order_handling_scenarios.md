@@ -39,7 +39,7 @@ These are dynamic orders whose behavior heavily depends on the **current positio
   - `B Stp` / `S Stp` (`/ibkr/buy_stop`, `/ibkr/sell_stop`) **schedule** the order: nothing is sent to IBKR until the current 5-minute bar completes, and the order is placed at the start of the next bar. A second click for the same bar is ignored. The `❌` button to the right of each one (`/ibkr/cancel_buy_stop`, `/ibkr/cancel_sell_stop`) cancels the scheduled task before it fires; it does not touch orders that are already at IBKR.
   - `B Late` / `S Late` (`/ibkr/late_buy_stop`, `/ibkr/late_sell_stop`) place the same order **immediately**.
   - In both cases the stop price comes from the last completed 5-minute bar: one tick above its high for a buy stop, one tick below its low for a sell stop.
-- **Backend Flow**: When the order is actually placed (for a scheduled order: at the start of the next bar, not at the click), the backend queries the current signed position (`_get_signed_position()`). It then executes one of four distinct sub-scenarios:
+- **Backend Flow**: When the order is actually placed (for a scheduled order: at the start of the next bar, not at the click), the backend queries the current signed position (`_get_signed_position()`). It then executes one of five distinct sub-scenarios:
   - **Scenario B1: Flat (No Position) -> Enter New Position**
     - The backend calculates dynamic Stop Loss (SL) and Take Profit (TP) prices based on recent bar data, swing highs/lows, and a predefined Profit/Loss ratio.
     - Places a **Bracket Order**:
@@ -56,7 +56,7 @@ These are dynamic orders whose behavior heavily depends on the **current positio
   - **Scenario B3: Opposite Direction, Exact Match (Close Position)**
     - The user is long N contracts and clicks Sell Stop for N contracts (or short N and clicks Buy Stop for N).
     - Places a **Standalone Stop Order** (`orderRef="CloseOnly"`). If an active stop order in the closing direction already exists, the backend adjusts that existing order's price instead of placing a new one, avoiding duplicate stop-loss orders for the same position direction.
-    - The lookup (`_find_existing_sl_order`) accepts any active `STP` order in the closing direction: a bracket or OCA stop loss, but also a bare stop (scenario F), an earlier `CloseOnly` stop or the trade monitor's trailing stop (section 6). It only skips a pending bracket entry (an order that other open orders name as their parent) and a bracket child whose parent entry has not filled yet.
+    - The lookup (`_find_existing_sl_order`) accepts any active `STP` order in the closing direction: a bracket or OCA stop loss, but also a bare stop (scenario F), an earlier `CloseOnly` stop or the trade monitor's trailing stop (section 6). It only skips a pending bracket entry (an order that other open orders name as their parent), a bracket child whose parent entry has not filled yet, and a `PartialClose` stop (B5).
     - **Lifecycle**: When this order fills, the position drops to 0. `_sync_sl_tp_volume()` detects the zero position and automatically cancels all remaining active SL/TP orders.
 
   - **Scenario B4: Opposite Direction, Partial Match (Close + Enter Reverse)**
@@ -66,6 +66,15 @@ These are dynamic orders whose behavior heavily depends on the **current positio
       2. If not found, we place **Two Distinct Orders**:
          - A Standalone Stop Order (N contracts) to close the existing position (`orderRef="CloseOnly"`).
          - A New Bracket Order (M - N contracts) to enter a net position in the opposite direction, complete with new SL and TP children.
+
+  - **Scenario B5: Opposite Direction, Smaller Quantity (Partial Close)**
+    - The user is long N contracts and clicks Sell Stop for M contracts (or short N and clicks Buy Stop for M), where M < N.
+    - Places a **Standalone Stop Order** for M contracts (`orderRef="PartialClose"`). No SL/TP bracket is attached, and the existing SL/TP orders of the position are left as they are.
+    - If a `PartialClose` stop is already working, the backend adjusts its price and quantity instead of placing a second one, so repeated clicks move the partial exit rather than stack several of them.
+    - **Lifecycle**: When the stop fills, the position drops to N - M and `_sync_sl_tp_volume()` shrinks the existing SL/TP orders to the remaining size. The synchronizer never enlarges a `PartialClose` stop to the whole position. It reduces it only if the position has become smaller than the stop (in the delayed re-check, once all events of a fill have arrived), and cancels it when the position is flat or has reversed.
+    - **Superseded by a full close**: A later stop for the whole position (B3 or B4) cancels the working `PartialClose` stop first, because both together would trade more contracts than the position holds. The `PartialClose` stop is also not counted as the position's exit bracket, so Auto-OCA still protects a position whose only closing order it is.
+    - **Known limit**: The partial stop and the position's stop loss are separate orders at IBKR. If the market trades through both before the synchronizer has shrunk the stop loss, more contracts are closed than the position holds.
+    - **Chart UI**: Renders like a bare stop (scenario F): a single dashed line that can be dragged to change the trigger price.
 
 ### C. Manual OCA Bracket Orders (One-Cancels-All)
 
@@ -187,10 +196,11 @@ To ensure SL/TP logic remains robust against manual interventions, split executi
      - pending bracket entries (an order that other active orders name as their parent) and their children,
      - bracket children whose parent filled less than 2 seconds ago (a reversal may be in progress; the delayed re-check cancels them if the position stays flat).
 
-     This is broader than SL/TP clean-up: standalone limit entries, bare stops and leftover `ScaleUp` or `CloseOnly` stops are cancelled as well.
+     This is broader than SL/TP clean-up: standalone limit entries, bare stops and leftover `ScaleUp`, `CloseOnly` or `PartialClose` stops are cancelled as well.
   3. **If active (position != 0, Long or Short)**:
      - Cancels any residual `BreakoutStop` order.
      - Leaves pending bracket entries and the children of a parent that has not filled yet alone.
+     - Keeps a `PartialClose` stop (B5) at its own quantity: it is cancelled if it points in the wrong direction and never enlarged. If it is larger than the position, the delayed re-check reduces it to the position size; the run on the position update leaves it alone, because the stop that caused that update still looks working then.
      - Treats every other order as an SL/TP order if it has an `ocaGroup`, a parent, one of the order references `BracketTP` / `BracketSL` / `TakeProfit` / `StopLoss`, or if it is a `STP`, `STP LMT` or `LMT` order in the closing direction. Bare stops and standalone limit orders in the closing direction therefore count as SL/TP orders.
      - Cancels SL/TP orders that point in the wrong direction. Updates the volume (`totalQuantity`) of the others to match the current position size without modifying their prices, and transmits the update to IBKR.
 
@@ -224,7 +234,7 @@ Requests that carry an `instrumentId` and create an order (market, position-awar
 
 - **Trigger**: Every completed 5-minute bar while a position is open. The monitor looks for an A-B-C pivot pattern (a higher low for a long position, a lower high for a short one) and waits for a bar to close beyond B.
 - **Action**: Moves the stop to three ticks beyond C (below `C.low` for a long, above `C.high` for a short):
-  - If active stop orders in the closing direction exist, the monitor picks the least protective one and re-prices it through `/ibkr/edit_order`, but only if the new price is nearer to the market.
+  - If active stop orders in the closing direction exist, the monitor picks the least protective one and re-prices it through `/ibkr/edit_order`, but only if the new price is nearer to the market. A `PartialClose` stop (B5) is not a candidate, because it is not the position's stop loss.
   - If none exists, it places a standalone stop for the whole position through `/ibkr/place_stop_order` with `orderRef="ABC_TrailingStop"`.
 
 ### B. End-of-Day Flatten

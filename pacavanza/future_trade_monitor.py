@@ -57,6 +57,12 @@ BACKEND_URL = f"http://localhost:{BACKEND_PORT}"
 # OMXS30 future tick size
 TICK_SIZE = 0.25
 
+# orderRef of a stop that closes only part of the position (set in
+# modules/ibkr_trading.py). It is not the position's stop loss, so the trailing
+# stop leaves it alone. The value is repeated here on purpose: importing
+# ibkr_trading would make this process log in to Avanza.
+PARTIAL_CLOSE_REF = "PartialClose"
+
 # Pivot detection: minimum bars on each leg
 PIVOT_LEFT = 2
 PIVOT_RIGHT = 2
@@ -339,6 +345,7 @@ class FutureTradeMonitor:
             if o.get("action") == action
             and o.get("orderType") in ("STP", "STP LMT")
             and not o.get("isDone", True)
+            and o.get("orderRef") != PARTIAL_CLOSE_REF
         ]
         if not candidates:
             return None

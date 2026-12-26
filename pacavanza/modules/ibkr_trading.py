@@ -33,6 +33,10 @@ AUTO_OCA_OFFSET = 30
 # this many breakout ranges (long stop price - short stop price) from the entry.
 BOSTP_TP_RANGE_MULTIPLE = 1
 
+# orderRef of a stop that closes only part of the open position. Unlike an SL/TP
+# order, the synchronizer never enlarges it to the whole position.
+PARTIAL_CLOSE_REF = "PartialClose"
+
 
 class IbkrTrading(BaseAvanzaTrading):
     """
@@ -184,6 +188,11 @@ class IbkrTrading(BaseAvanzaTrading):
                     f"_find_existing_sl_order: skip order {order.orderId} due to action mismatch ({order.action} != {closing_action})"
                 )
                 continue
+            if getattr(order, "orderRef", "") == PARTIAL_CLOSE_REF:
+                LOGGER.info(
+                    f"_find_existing_sl_order: skip order {order.orderId} because it only closes part of the position"
+                )
+                continue
             # Must belong to a bracket (parentId/parentPermId) or OCA group
             parent_id = getattr(order, "parentId", 0)
             if parent_id == IB_UNSET_INT:
@@ -234,10 +243,15 @@ class IbkrTrading(BaseAvanzaTrading):
         LOGGER.info(f"_find_existing_sl_order: no matching SL found")
         return None
 
-    def _sync_sl_tp_volume(self) -> None:
+    def _sync_sl_tp_volume(self, settled: bool = False) -> None:
         """
         Synchronize the volume of all active SL and TP orders
         to match the current position size.
+
+        settled=True is passed by the delayed re-check, when all events of a
+        fill have arrived. Only then is an oversized partial-close stop
+        reduced: right after a position update, the stop that caused the update
+        still looks working.
 
         When position is 0 (flat), cancels orphaned orders while protecting
         any pending bracket entries (active parents and their children).
@@ -354,6 +368,39 @@ class IbkrTrading(BaseAvanzaTrading):
                 )
                 self.ib.cancelOrder(t.order)
                 cancelled_count += 1
+                continue
+            if getattr(t.order, "orderRef", "") == PARTIAL_CLOSE_REF:
+                # A partial-close stop keeps its own quantity: it is never
+                # enlarged to the whole position like an SL/TP order. It is only
+                # reduced when the position became smaller than the stop, so
+                # that it cannot reverse the position.
+                if t.order.action != closing_action:
+                    LOGGER.info(
+                        f"Sync: Wrong direction, cancelling partial-close orderId={t.order.orderId}"
+                    )
+                    self.ib.cancelOrder(t.order)
+                    cancelled_count += 1
+                elif t.order.totalQuantity > abs_pos and not settled:
+                    # This stop may be the one that has just filled (its
+                    # execution details arrive after the position update), so
+                    # do not modify it now. The delayed re-check decides.
+                    LOGGER.info(
+                        f"Sync: partial-close orderId={t.order.orderId} "
+                        f"({t.order.totalQuantity}) exceeds the position "
+                        f"({abs_pos}), re-checking shortly"
+                    )
+                    self._schedule_delayed_sync()
+                elif t.order.totalQuantity > abs_pos:
+                    LOGGER.info(
+                        f"Sync: Capping partial-close orderId={t.order.orderId} "
+                        f"volume {t.order.totalQuantity} -> {abs_pos}"
+                    )
+                    try:
+                        self.edit_order(t.order.orderId, quantity=abs_pos)
+                    except Exception as e:
+                        LOGGER.error(
+                            f"Sync: Failed to cap orderId={t.order.orderId}: {e}"
+                        )
                 continue
             parent_id = getattr(t.order, "parentId", 0)
             if parent_id == IB_UNSET_INT:
@@ -649,6 +696,64 @@ class IbkrTrading(BaseAvanzaTrading):
         return parent_trade
 
     # --------------------------------------------------------------------------
+    # Partial close helper
+    # --------------------------------------------------------------------------
+
+    def _working_partial_close_stops(self, closing_action: str) -> List[Trade]:
+        """Return the working partial-close stops in the given direction."""
+        return [
+            t
+            for t in self._get_open_ib_trades()
+            if t.contract.conId == self.contract.conId
+            and t.isActive()
+            and getattr(t.order, "orderRef", "") == PARTIAL_CLOSE_REF
+            and t.order.action == closing_action
+        ]
+
+    def _cancel_partial_close_stops(self, closing_action: str) -> None:
+        """
+        Cancel the working partial-close stops in the given direction.
+
+        A stop for the whole position (full close or close-and-reverse)
+        supersedes them: left working, both would trigger and trade more
+        contracts than the position holds.
+        """
+        for t in self._working_partial_close_stops(closing_action):
+            LOGGER.info(
+                f"Cancelling partial-close stop orderId={t.order.orderId}: "
+                f"superseded by a stop for the whole position"
+            )
+            self.ib.cancelOrder(t.order)
+
+    def _place_partial_close_stop(
+        self, closing_action: str, volume: int, stop_price: float
+    ) -> None:
+        """
+        Close `volume` contracts of a larger position with a standalone stop.
+
+        The position's SL/TP orders are left alone; once the stop fills,
+        _sync_sl_tp_volume() shrinks them to the remaining position. A
+        partial-close stop that is already working is adjusted instead of
+        adding a second one, like the stop loss in the full-close scenario.
+        """
+        new_price = self._round_price(stop_price)
+        existing = next(iter(self._working_partial_close_stops(closing_action)), None)
+        if existing:
+            LOGGER.info(
+                f"Partial close: adjusting existing stop orderId="
+                f"{existing.order.orderId} to volume={volume}, price={new_price}"
+            )
+            self.edit_order(existing.order.orderId, price=new_price, quantity=volume)
+            return
+        order = StopOrder(closing_action, volume, new_price, tif="DAY")
+        order.orderRef = PARTIAL_CLOSE_REF
+        trade = self._place_ib_order(order)
+        LOGGER.info(
+            f"Placed {closing_action} STOP (partial close) via IBKR: "
+            f"orderId={trade.order.orderId}, volume={volume}, stopPrice={new_price}"
+        )
+
+    # --------------------------------------------------------------------------
     # Override: broker-specific order execution hooks (ib_async)
     # Position-aware logic for buy stop and sell stop.
     # --------------------------------------------------------------------------
@@ -762,12 +867,26 @@ class IbkrTrading(BaseAvanzaTrading):
         3. Short, abs(pos) == volume → Close short: stop only
         4. Short, abs(pos) < volume → Close + enter long: bracket for full
            volume with SL/TP for net (volume - abs(pos)) contracts
+        5. Short, abs(pos) > volume → Close part of the short: stop only
         """
         signed_pos = self._get_signed_position()
         LOGGER.info(
             f"Buy stop: volume={volume}, signed_pos={signed_pos}, "
             f"stop_price={stop_price}"
         )
+
+        if signed_pos < 0 and 0 < volume < abs(signed_pos):
+            # Scenario 5: Close part of the short — standalone stop only
+            LOGGER.info(
+                f"Buy stop: closing {volume} of {abs(signed_pos)} short contracts"
+            )
+            self._place_partial_close_stop("BUY", volume, stop_price)
+            return
+
+        if signed_pos < 0 and volume >= abs(signed_pos):
+            # Scenarios 3 and 4 close the whole short: a pending partial-close
+            # stop would buy on top of that.
+            self._cancel_partial_close_stops("BUY")
 
         if signed_pos < 0 and abs(signed_pos) == volume:
             # Scenario 3: Close short — standalone stop only, no SL/TP
@@ -869,6 +988,7 @@ class IbkrTrading(BaseAvanzaTrading):
         3. Long, pos == volume → Close long: stop only
         4. Long, pos < volume → Close + enter short: bracket for full volume
            with SL/TP for net (volume - pos) contracts
+        5. Long, pos > volume → Close part of the long: stop only
 
         For short entries, SL/TP are computed from bar data:
         - SL (buy stop) = swing_high + tick (consecutive bear bars)
@@ -880,6 +1000,17 @@ class IbkrTrading(BaseAvanzaTrading):
             f"Sell stop: volume={volume}, signed_pos={signed_pos}, "
             f"stop_price={stop_price}"
         )
+
+        if signed_pos > 0 and 0 < volume < signed_pos:
+            # Scenario 5: Close part of the long — standalone stop only
+            LOGGER.info(f"Sell stop: closing {volume} of {signed_pos} long contracts")
+            self._place_partial_close_stop("SELL", volume, stop_price)
+            return
+
+        if signed_pos > 0 and volume >= signed_pos:
+            # Scenarios 3 and 4 close the whole long: a pending partial-close
+            # stop would sell on top of that.
+            self._cancel_partial_close_stops("SELL")
 
         if signed_pos > 0 and signed_pos == volume:
             # Scenario 3: Close long — standalone stop only, no SL/TP
@@ -1425,6 +1556,7 @@ class IbkrTrading(BaseAvanzaTrading):
             return False
         if getattr(order, "orderRef", "") in (
             "CloseOnly",
+            PARTIAL_CLOSE_REF,
             "BracketTP",
             "BracketSL",
             "TakeProfit",
@@ -1476,6 +1608,9 @@ class IbkrTrading(BaseAvanzaTrading):
             if getattr(order, "orderRef", "") == "BreakoutStop" or getattr(
                 order, "ocaGroup", ""
             ).startswith("ibkr_oca_bostp_"):
+                continue
+            # A partial-close stop covers part of the position only
+            if getattr(order, "orderRef", "") == PARTIAL_CLOSE_REF:
                 continue
             if getattr(order, "ocaGroup", ""):
                 return True
@@ -1931,7 +2066,7 @@ class IbkrTrading(BaseAvanzaTrading):
             await asyncio.sleep(1.5)
             try:
                 LOGGER.debug("Delayed sync: running _sync_sl_tp_volume safety check")
-                self._sync_sl_tp_volume()
+                self._sync_sl_tp_volume(settled=True)
                 if self._pending_entry_fills:
                     self._process_pending_entry_fills()
                 if self._on_change_callback:
