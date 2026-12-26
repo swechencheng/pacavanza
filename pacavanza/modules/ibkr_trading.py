@@ -1584,16 +1584,68 @@ class IbkrTrading(BaseAvanzaTrading):
             return False
         return True
 
-    def _has_active_oca_or_bracket(self) -> bool:
+    def _pending_bracket_entry_ids(self, open_trades: List[Trade]) -> set:
+        """
+        Order ids of bracket entries that show no fill: active orders without
+        any recorded fill that other open orders name as their parent.
+        """
+        return {
+            t.order.orderId
+            for t in open_trades
+            if t.contract.conId == self.contract.conId
+            and t.isActive()
+            and not t.fills
+            and any(
+                getattr(ct.order, "parentId", 0) == t.order.orderId
+                for ct in open_trades
+                if ct is not t
+            )
+        }
+
+    def _queued_entry_fills_explain_position(self, pos: int) -> bool:
+        """
+        True if the queued entry fills alone account for the whole position.
+
+        The position update arrives before the execution details, so the
+        position already contains every fill. When the fills seen so far add
+        up to it, no other order can have contributed, and a bracket entry
+        that shows no fill is really still pending.
+        """
+        net = sum(
+            f.get("volume", 0) if f.get("side") == "buy" else -f.get("volume", 0)
+            for f in self._pending_entry_fills
+        )
+        return pos != 0 and net == pos
+
+    def _has_active_oca_or_bracket(self, ignore_pending_entries: bool = False) -> bool:
         """
         Return True if there are any active exit OCA or bracket orders for this
         contract. Used to avoid stacking multiple auto-OCA brackets.
+
+        The TP/SL children of a bracket entry protect a future position until
+        that entry fills, but on a position update a pending entry and one that
+        has just filled look the same. So they count as exit orders unless the
+        caller passes ignore_pending_entries=True, which it may only do when
+        the known fills explain the whole position
+        (_queued_entry_fills_explain_position).
         """
         signed_pos = self._get_signed_position()
         closing_action = "SELL" if signed_pos > 0 else "BUY"
+        open_trades = self._get_open_ib_trades()
+        pending_entry_ids = (
+            self._pending_bracket_entry_ids(open_trades)
+            if ignore_pending_entries
+            else set()
+        )
 
-        for t in self._get_open_ib_trades():
+        for t in open_trades:
             if t.contract.conId != self.contract.conId or not t.isActive():
+                continue
+            # A bracket entry that has not filled, and its children
+            if (
+                t.order.orderId in pending_entry_ids
+                or getattr(t.order, "parentId", 0) in pending_entry_ids
+            ):
                 continue
             if t.orderStatus.status in (
                 "PendingCancel",
@@ -1702,6 +1754,11 @@ class IbkrTrading(BaseAvanzaTrading):
                 self._pending_entry_fills.clear()
             return
 
+        # Decided before the queue is drained: only then may a bracket entry
+        # that shows no fill be treated as still pending (see
+        # _has_active_oca_or_bracket).
+        fills_explain_position = self._queued_entry_fills_explain_position(pos)
+
         if not self._pending_entry_fills:
             # If position is active from flat, but fills queue was empty,
             # check if an OCA bracket is already protecting it
@@ -1756,7 +1813,9 @@ class IbkrTrading(BaseAvanzaTrading):
             or calculated_pre_fill_pos == 0
         )
 
-        has_bracket = self._has_active_oca_or_bracket()
+        has_bracket = self._has_active_oca_or_bracket(
+            ignore_pending_entries=fills_explain_position
+        )
 
         # Check if this fill is scaling up an existing position:
         # A scale-up occurs ONLY when:
@@ -2141,7 +2200,14 @@ class IbkrTrading(BaseAvanzaTrading):
                     f"@ {exec_obj.price} (pre-fill position={pre_fill_pos}) for auto-OCA processing"
                 )
                 # If position is already non-zero and no bracket exists yet, place immediately!
-                if self._get_signed_position() != 0 and not self._has_active_oca_or_bracket():
+                # A bracket entry that is still pending does not count as one,
+                # provided the fills known by now explain the whole position.
+                current_pos = self._get_signed_position()
+                if current_pos != 0 and not self._has_active_oca_or_bracket(
+                    ignore_pending_entries=self._queued_entry_fills_explain_position(
+                        current_pos
+                    )
+                ):
                     self._process_pending_entry_fills()
             except Exception as e:
                 LOGGER.error(f"Auto-OCA: error queuing fill: {e}")
