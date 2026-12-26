@@ -29,6 +29,10 @@ IB_UNSET_LONG = 9223372036854775807
 # with TP and SL this many points away from the fill price.
 AUTO_OCA_OFFSET = 30
 
+# Breakout Stop OCA: when one of the two stops fills, the take profit is placed
+# this many breakout ranges (long stop price - short stop price) from the entry.
+BOSTP_TP_RANGE_MULTIPLE = 1
+
 
 class IbkrTrading(BaseAvanzaTrading):
     """
@@ -1491,16 +1495,60 @@ class IbkrTrading(BaseAvanzaTrading):
                     return True
         return False
 
+    def _find_triggered_bostp_trade(
+        self, pos: int, entry_price: float
+    ) -> Optional[Trade]:
+        """
+        Return the Breakout Stop order that opened the current position, or None.
+
+        IBKR delivers positionEvent before execDetailsEvent, so when the position
+        opens the fill is not queued yet and the filled BO-STP order has neither
+        a fill nor the Filled status. It is recognised by what is known at that
+        moment: a BO-STP order in the entry direction that is not finished, and
+        an entry price that has reached its stop price. An entry at a price
+        inside the breakout range comes from another order placed while the
+        pair was pending.
+
+        Call this before _sync_sl_tp_volume(): with a position open, the
+        synchronizer sends a cancel request for every BO-STP order that still
+        looks working, including the one that has just filled.
+        """
+        entry_action = "BUY" if pos > 0 else "SELL"
+        for t in self._get_open_ib_trades():
+            if t.contract.conId != self.contract.conId:
+                continue
+            if t.isDone() or t.orderStatus.status == "Inactive":
+                continue
+            order = t.order
+            is_bostp = getattr(order, "orderRef", "") == "BreakoutStop" or getattr(
+                order, "ocaGroup", ""
+            ).startswith("ibkr_oca_bostp_")
+            if not is_bostp or order.action != entry_action:
+                continue
+            stop_price = getattr(order, "auxPrice", None)
+            if not stop_price or stop_price <= 0:
+                continue
+            if pos > 0 and entry_price >= stop_price:
+                return t
+            if pos < 0 and entry_price <= stop_price:
+                return t
+        return None
+
     def _process_pending_entry_fills(
         self,
         old_pos: int = 0,
         old_avg_cost: float = 0.0,
         current_avg_cost: float = 0.0,
         was_flat: bool = False,
+        triggered_bostp: Optional[Trade] = None,
     ) -> None:
         """
         Processes entry fills to attach live Auto-OCA brackets (or handle scale-ups).
         Called from _on_position, _on_exec_details, or delayed sync.
+
+        triggered_bostp is the Breakout Stop order that _on_position identified as
+        the one that opened the position (see _find_triggered_bostp_trade). It is
+        only used when no fill is queued yet.
 
         Logic:
         1. If a position was opened from flat (or has no existing active exit bracket),
@@ -1508,7 +1556,9 @@ class IbkrTrading(BaseAvanzaTrading):
         2. If scaling up an existing position (fill in same direction AND an active bracket
            already exists), do NOT create any duplicate OCA orders. The existing SL/TP orders
            have already been volume-synced in _sync_sl_tp_volume.
-        3. TP and SL are determined via fill_price ± AUTO_OCA_OFFSET (or 2:1 for BO-STP).
+        3. TP and SL are determined via fill_price ± AUTO_OCA_OFFSET. After a BO-STP fill
+           the SL is the opposite breakout price and the TP is BOSTP_TP_RANGE_MULTIPLE
+           breakout ranges from the entry.
         """
         pos = self._get_signed_position()
         if pos == 0:
@@ -1531,6 +1581,16 @@ class IbkrTrading(BaseAvanzaTrading):
                     "orderRef": "",
                     "ocaGroup": "",
                 }
+                # positionEvent normally precedes execDetailsEvent, so a BO-STP
+                # fill reaches this branch too and must keep its BO bracket.
+                if triggered_bostp:
+                    fill = {
+                        **fill,
+                        "orderId": triggered_bostp.order.orderId,
+                        "orderType": triggered_bostp.order.orderType,
+                        "orderRef": "BreakoutStop",
+                        "ocaGroup": getattr(triggered_bostp.order, "ocaGroup", ""),
+                    }
             else:
                 return
         else:
@@ -1604,14 +1664,22 @@ class IbkrTrading(BaseAvanzaTrading):
             high_price = bostp_data.get("high_price")
             low_price = bostp_data.get("low_price")
 
-            # Fallback: search open/recent trades in this OCA group
+            # Fallback (e.g. after a restart, _bostp_info is memory-only): read the
+            # prices from the orders of this pair. Other BO pairs of the session
+            # may still be listed, so match on the OCA group; only when the fill
+            # carries no group name, fall back to the order reference.
             if high_price is None or low_price is None:
                 prices = []
                 for t in self.ib.trades():
-                    if t.contract.conId == self.contract.conId and (
-                        getattr(t.order, "ocaGroup", "") == bostp_oca_group
-                        or getattr(t.order, "orderRef", "") == "BreakoutStop"
-                    ):
+                    if bostp_oca_group:
+                        same_pair = (
+                            getattr(t.order, "ocaGroup", "") == bostp_oca_group
+                        )
+                    else:
+                        same_pair = (
+                            getattr(t.order, "orderRef", "") == "BreakoutStop"
+                        )
+                    if t.contract.conId == self.contract.conId and same_pair:
                         p = getattr(t.order, "auxPrice", None)
                         if p is not None and p > 0:
                             prices.append(float(p))
@@ -1634,9 +1702,11 @@ class IbkrTrading(BaseAvanzaTrading):
                     else (entry_price - AUTO_OCA_OFFSET)
                 )
                 if range_pts is not None and range_pts > 0:
-                    tp_price = entry_price + 2 * range_pts
+                    tp_price = entry_price + BOSTP_TP_RANGE_MULTIPLE * range_pts
                 else:
-                    tp_price = entry_price + 2 * abs(entry_price - sl_price)
+                    tp_price = entry_price + BOSTP_TP_RANGE_MULTIPLE * abs(
+                        entry_price - sl_price
+                    )
             else:
                 action = "BUY"
                 sl_price = (
@@ -1645,9 +1715,11 @@ class IbkrTrading(BaseAvanzaTrading):
                     else (entry_price + AUTO_OCA_OFFSET)
                 )
                 if range_pts is not None and range_pts > 0:
-                    tp_price = entry_price - 2 * range_pts
+                    tp_price = entry_price - BOSTP_TP_RANGE_MULTIPLE * range_pts
                 else:
-                    tp_price = entry_price - 2 * abs(sl_price - entry_price)
+                    tp_price = entry_price - BOSTP_TP_RANGE_MULTIPLE * abs(
+                        sl_price - entry_price
+                    )
 
             tp_price = self._round_price(tp_price)
             sl_price = self._round_price(sl_price)
@@ -1774,7 +1846,11 @@ class IbkrTrading(BaseAvanzaTrading):
         positionEvent fires AFTER ib.positions() has been updated with the new
         quantity, so _get_signed_position() will return the correct new value
         here.  This is the correct place to synchronise SL/TP volumes after a
-        fill, because execDetailsEvent fires BEFORE the position is refreshed.
+        fill, because it is the only event that guarantees the new quantity.
+
+        The order of positionEvent and execDetailsEvent is not guaranteed. In
+        practice positionEvent comes first (all 41 paper fills logged
+        2026-11-24..2026-12-23), so the fill details may not be known yet here.
         """
         if position.contract.conId != self.contract.conId:
             return
@@ -1793,6 +1869,19 @@ class IbkrTrading(BaseAvanzaTrading):
         if new_pos == 0:
             self._is_flat = True
 
+        # Identify a Breakout Stop fill before the synchronizer touches the
+        # orders: it cancels "residual" BO-STP orders, and the one that just
+        # filled still looks working because its execution details have not
+        # arrived yet.
+        triggered_bostp = None
+        if was_flat and new_pos != 0:
+            try:
+                triggered_bostp = self._find_triggered_bostp_trade(
+                    new_pos, current_avg_cost
+                )
+            except Exception as e:
+                LOGGER.error(f"Auto-OCA: error identifying a Breakout Stop fill: {e}")
+
         try:
             self._sync_sl_tp_volume()
         except Exception as e:
@@ -1806,6 +1895,7 @@ class IbkrTrading(BaseAvanzaTrading):
                 old_avg_cost=old_avg_cost,
                 current_avg_cost=current_avg_cost,
                 was_flat=was_flat,
+                triggered_bostp=triggered_bostp,
             )
         except Exception as e:
             LOGGER.error(f"Auto-OCA: error processing pending fills: {e}")
@@ -1861,9 +1951,10 @@ class IbkrTrading(BaseAvanzaTrading):
             return
 
         # NOTE: We intentionally do NOT call _sync_sl_tp_volume here.
-        # ib.positions() is NOT yet updated when execDetailsEvent fires — it
-        # updates asynchronously via a separate positionEvent.  Calling
-        # _sync_sl_tp_volume here would read the OLD position size, causing the
+        # ib.positions() is not guaranteed to be updated when execDetailsEvent
+        # fires — it updates via a separate positionEvent, which may come before
+        # or after this event (in practice before).  Calling
+        # _sync_sl_tp_volume here could read the OLD position size, causing the
         # SL/TP quantity check (totalQuantity != abs_pos) to always be False and
         # silently skip the update.  Instead we call _sync_sl_tp_volume from
         # _on_position, which fires only after ib.positions() is up to date.
