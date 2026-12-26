@@ -1,5 +1,6 @@
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
 from pacavanza.indicators.indicators import (
     calculate_volume_sma,
     calculate_rvol,
@@ -8,6 +9,30 @@ from pacavanza.indicators.indicators import (
     calculate_cumulative_rvol,
     incremental_cumulative_rvol_update,
 )
+
+
+def pin_instrument_data_clock(test_case, instant):
+    """
+    Freeze the wall clock that InstrumentData trims its bar history against.
+
+    When a bar completes, InstrumentData drops every archived bar that ended
+    more than max_history_hours (30 days by default) before datetime.now().
+    A test that completes a bar from fixed timestamps pins the clock next to
+    those timestamps first; otherwise its bars are trimmed away as soon as the
+    real date has moved past that window.
+    """
+
+    class PinnedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # Same contract as datetime.now: aware in tz, naive local time without.
+            if tz is None:
+                return instant.astimezone().replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    patcher = patch("pacavanza.modules.instrument_data.datetime", PinnedDateTime)
+    patcher.start()
+    test_case.addCleanup(patcher.stop)
 
 
 class TestVolumeIndicators(unittest.TestCase):
@@ -122,6 +147,13 @@ class TestVolumeIndicators(unittest.TestCase):
     def test_instrument_data_trade_volume_aggregation(self):
         from pacavanza.modules.instrument_data import InstrumentData
 
+        # On the live feed a trade's timestamp is "now", so pin the wall clock to
+        # the last trade below. Unpinned, these fixed dates are older than the
+        # default 30-day history window and the completed bar is trimmed at once.
+        pin_instrument_data_clock(
+            self, datetime(2026, 10, 12, 7, 5, 1, tzinfo=timezone.utc)
+        )
+
         id_data = InstrumentData(interval_seconds=300, instrument_id="OMXS306J")
 
         # Trade 1 at 09:01:00
@@ -166,6 +198,41 @@ class TestVolumeIndicators(unittest.TestCase):
         new_bar = id_data.current_bars["OMXS306J"]
         self.assertEqual(new_bar["open"], 3252.0)
         self.assertEqual(new_bar["volume"], 7)
+
+    def test_instrument_data_trims_bars_older_than_max_history(self):
+        """
+        When a bar completes it is archived, and every archived bar that ended
+        more than max_history_hours ago is dropped.
+        """
+        from pacavanza.modules.instrument_data import InstrumentData
+
+        id_data = InstrumentData(
+            interval_seconds=300, instrument_id="OMXS306J", max_history_hours=24
+        )
+
+        def utc(day, hour, minute, second=0):
+            return datetime(2026, 10, day, hour, minute, second, tzinfo=timezone.utc)
+
+        def trade_at(when):
+            # On the live feed a trade arrives when the wall clock reads its time.
+            pin_instrument_data_clock(self, when)
+            id_data.add_trade(price=3250.0, volume=1, timestamp=when)
+
+        def archived_bar_starts():
+            return [bar["start_time"] for bar in id_data.completed_ohlc["OMXS306J"]]
+
+        trade_at(utc(12, 7, 1))  # opens the 10-12 07:00 bar
+        trade_at(utc(12, 7, 31))  # completes it, opens the 10-12 07:30 bar
+        # A day later the 07:00 bar ended 24 h 15 min ago and the 07:30 bar
+        # 23 h 45 min ago: only the second is still inside the 24 hour window.
+        trade_at(utc(13, 7, 20, 1))  # completes the 07:30 bar
+        trade_at(utc(13, 7, 25, 1))  # completes the 10-13 07:20 bar
+        self.assertEqual(archived_bar_starts(), [utc(12, 7, 30), utc(13, 7, 20)])
+
+        # Two days without a trade: the bar that completes now is already older
+        # than the window, and so is everything archived before it.
+        trade_at(utc(15, 8, 0))
+        self.assertEqual(archived_bar_starts(), [])
 
     def test_history_reconciliation_merging(self):
         from pacavanza.modules.instrument_data import InstrumentData
